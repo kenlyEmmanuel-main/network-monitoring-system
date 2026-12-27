@@ -1,0 +1,8 @@
+[package]
+name = "nms-window"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nms-core.workspace = true
+slint = { version = "1.19", default-features = false, features = ["compat-1-2", "std", "backend-winit", "renderer-software"] }

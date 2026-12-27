@@ -1,0 +1,296 @@
+//! Verdicts derived from raw measurements. Nothing here is stored.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::config::Config;
+use crate::db::{Check, Test};
+use crate::local;
+
+/// Below this signal the Wi-Fi link itself is suspect.
+const WEAK_SIGNAL_DBM: i64 = -75;
+/// Share of the negotiated Wi-Fi rate that real downloads can be expected to reach.
+const WIFI_EFFICIENCY: f64 = 0.5;
+const MIN_TESTS: usize = 24;
+const MIN_DAYS: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Online,
+    /// The router answers but the internet does not.
+    Outage,
+    DnsFault,
+    /// The router itself is unreachable, so the ISP cannot be judged.
+    LocalFault,
+}
+
+impl fmt::Display for Connection {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Self::Online => "online",
+            Self::Outage => "internet outage",
+            Self::DnsFault => "DNS fault",
+            Self::LocalFault => "router or Wi-Fi fault",
+        })
+    }
+}
+
+pub fn connection(c: &Check) -> Connection {
+    let internet = c.inet_a_ms.is_some() || c.inet_b_ms.is_some();
+    match (internet, c.dns_ms.is_some(), c.gateway_ms.is_some()) {
+        (true, true, _) => Connection::Online,
+        (true, false, _) => Connection::DnsFault,
+        (false, _, true) => Connection::Outage,
+        (false, _, false) => Connection::LocalFault,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    Normal,
+    Slow,
+    Inconclusive(&'static str),
+}
+
+impl fmt::Display for Verdict {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Normal => f.write_str("normal"),
+            Self::Slow => f.write_str("slow"),
+            Self::Inconclusive(why) => write!(f, "inconclusive: {why}"),
+        }
+    }
+}
+
+/// The speed this link should reach: the plan, or less when Wi-Fi cannot carry it.
+/// `None` when the Wi-Fi rate is unknown.
+pub fn expected_mbps(cfg: &Config, t: &Test) -> Option<f64> {
+    if t.link.kind == "wifi" {
+        t.link.mbps.map(|rate| cfg.plan_mbps.min(rate * WIFI_EFFICIENCY))
+    } else {
+        Some(t.link.mbps.map_or(cfg.plan_mbps, |rate| cfg.plan_mbps.min(rate * 0.9)))
+    }
+}
+
+pub fn classify(cfg: &Config, t: &Test) -> Verdict {
+    if t.error.is_some() || t.window_ms == 0 {
+        return Verdict::Inconclusive("test failed");
+    }
+    // Interference only ever lowers a result, so a good speed needs no further checks.
+    if t.mbps() >= cfg.plan_mbps * cfg.slow_fraction {
+        return Verdict::Normal;
+    }
+    let Some(expected) = expected_mbps(cfg, t) else {
+        return Verdict::Inconclusive("Wi-Fi speed unknown");
+    };
+    if t.mbps() >= expected * cfg.slow_fraction {
+        return Verdict::Normal;
+    }
+    if t.cuts > 0 {
+        return Verdict::Inconclusive("connections kept breaking");
+    }
+    if t.link.kind == "wifi" && t.link.signal_dbm.is_none_or(|s| s < WEAK_SIGNAL_DBM) {
+        return Verdict::Inconclusive("weak Wi-Fi");
+    }
+    if t.other_bytes * 5 > t.total_bytes {
+        return Verdict::Inconclusive("laptop was busy");
+    }
+    Verdict::Slow
+}
+
+/// One scheduled or manual test together with the repeats made on the other server.
+#[derive(Debug, Clone)]
+pub struct Episode {
+    pub ts: i64,
+    pub verdict: Verdict,
+}
+
+/// A verdict for every test, where a slow one only stands if its repeat agrees.
+pub fn judge(cfg: &Config, tests: &[Test]) -> Vec<Verdict> {
+    let repeats: BTreeMap<i64, &Test> =
+        tests.iter().filter_map(|t| t.confirms.map(|id| (id, t))).collect();
+    tests
+        .iter()
+        .map(|t| match classify(cfg, t) {
+                Verdict::Slow if t.confirms.is_none() => match repeats.get(&t.id).map(|r| classify(cfg, r)) {
+                    Some(Verdict::Slow) => Verdict::Slow,
+                    Some(Verdict::Normal) => Verdict::Inconclusive("only one server was slow"),
+                    Some(Verdict::Inconclusive(why)) => Verdict::Inconclusive(why),
+                    None => Verdict::Inconclusive("not repeated"),
+                },
+                other => other,
+        })
+        .collect()
+}
+
+pub fn episodes(cfg: &Config, tests: &[Test]) -> Vec<Episode> {
+    tests
+        .iter()
+        .zip(judge(cfg, tests))
+        .filter(|(t, _)| t.confirms.is_none())
+        .map(|(t, verdict)| Episode { ts: t.ts, verdict })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Summary {
+    NotEnoughData { usable: usize },
+    Normal,
+    OccasionallySlow,
+    MostlySlow,
+    /// Slow on several days at the same hours, and mostly fine otherwise.
+    SuspectedThrottling { from_hour: i8, to_hour: i8, days: usize },
+}
+
+impl fmt::Display for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::NotEnoughData { usable } => {
+                write!(f, "not enough data yet ({usable} usable tests; needs {MIN_TESTS} over {MIN_DAYS} days)")
+            }
+            Self::Normal => f.write_str("normal"),
+            Self::OccasionallySlow => f.write_str("occasionally slow, no clear pattern"),
+            Self::MostlySlow => f.write_str("slow most of the time"),
+            Self::SuspectedThrottling { from_hour, to_hour, days } => write!(
+                f,
+                "suspected throttling: slow around {from_hour:02}:00-{to_hour:02}:00 on {days} days (congestion can look the same)"
+            ),
+        }
+    }
+}
+
+pub fn summarize(episodes: &[Episode]) -> Summary {
+    let usable: Vec<_> = episodes
+        .iter()
+        .filter(|e| matches!(e.verdict, Verdict::Normal | Verdict::Slow))
+        .map(|e| (e.ts, local(e.ts).hour(), e.verdict == Verdict::Slow))
+        .collect();
+    let days: BTreeSet<_> = usable.iter().map(|u| local(u.0).date()).collect();
+    if usable.len() < MIN_TESTS || days.len() < MIN_DAYS {
+        return Summary::NotEnoughData { usable: usable.len() };
+    }
+    let slow = usable.iter().filter(|u| u.2).count();
+    if slow == 0 {
+        return Summary::Normal;
+    }
+    if slow * 2 >= usable.len() {
+        return Summary::MostlySlow;
+    }
+    // Try every daily window of 1 to 12 hours; keep the one that best separates slow from normal.
+    let pattern = (0..24i8)
+        .flat_map(|from| (1..=12i8).map(move |length| (from, length)))
+        .filter_map(|(from, length)| {
+            let (window, rest): (Vec<&(i64, i8, bool)>, Vec<&(i64, i8, bool)>) =
+                usable.iter().partition(|u| (u.1 - from).rem_euclid(24) < length);
+            let window_slow = window.iter().filter(|u| u.2).count();
+            let rest_slow = slow - window_slow;
+            // Counted from the window's start, so one night does not become two days.
+            let slow_days = window
+                .iter()
+                .filter(|u| u.2)
+                .map(|u| local(u.0 - i64::from(from) * 3600).date())
+                .collect::<BTreeSet<_>>()
+                .len();
+            (slow_days >= MIN_DAYS && window_slow * 2 >= window.len() && rest_slow * 4 < rest.len())
+                .then(|| (2 * window_slow as i64 - window.len() as i64, from, length, slow_days))
+        })
+        .max_by_key(|p| p.0);
+    match pattern {
+        Some((_, from, length, days)) => {
+            Summary::SuspectedThrottling { from_hour: from, to_hour: (from + length) % 24, days }
+        }
+        None => Summary::OccasionallySlow,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::Link;
+
+    fn test(mbps: f64, kind: &str, signal: Option<i64>, rate: f64) -> Test {
+        Test {
+            total_bytes: 10_000_000,
+            window_bytes: (mbps * 125_000.0) as u64,
+            window_ms: 1000,
+            link: Link { kind: kind.into(), signal_dbm: signal, mbps: Some(rate), ..Link::default() },
+            ..Test::default()
+        }
+    }
+
+    #[test]
+    fn wifi_is_judged_by_what_it_can_carry() {
+        let cfg = Config::default();
+        assert_eq!(classify(&cfg, &test(70.0, "wifi", Some(-62), 206.0)), Verdict::Normal);
+        assert_eq!(classify(&cfg, &test(20.0, "wifi", Some(-62), 206.0)), Verdict::Slow);
+        assert_eq!(classify(&cfg, &test(20.0, "wifi", Some(-80), 206.0)), Verdict::Inconclusive("weak Wi-Fi"));
+        assert_eq!(classify(&cfg, &test(70.0, "cable", None, 1000.0)), Verdict::Slow);
+    }
+
+    #[test]
+    fn faults_and_other_traffic_never_count_as_slow() {
+        let cfg = Config::default();
+        let failed = Test { error: Some("timeout".into()), ..test(0.0, "cable", None, 1000.0) };
+        assert_eq!(classify(&cfg, &failed), Verdict::Inconclusive("test failed"));
+        let cut = Test { cuts: 2, ..test(20.0, "cable", None, 1000.0) };
+        assert_eq!(classify(&cfg, &cut), Verdict::Inconclusive("connections kept breaking"));
+        let busy = Test { other_bytes: 5_000_000, ..test(20.0, "cable", None, 1000.0) };
+        assert_eq!(classify(&cfg, &busy), Verdict::Inconclusive("laptop was busy"));
+    }
+
+    #[test]
+    fn slow_needs_the_second_server_to_agree() {
+        let cfg = Config::default();
+        let first = Test { id: 1, ..test(20.0, "cable", None, 1000.0) };
+        let verdict = |repeat: Option<f64>| {
+            let mut tests = vec![first.clone()];
+            tests.extend(repeat.map(|m| Test { id: 2, confirms: Some(1), ..test(m, "cable", None, 1000.0) }));
+            episodes(&cfg, &tests).remove(0).verdict
+        };
+        assert_eq!(verdict(Some(20.0)), Verdict::Slow);
+        assert_eq!(verdict(Some(250.0)), Verdict::Inconclusive("only one server was slow"));
+        assert_eq!(verdict(None), Verdict::Inconclusive("not repeated"));
+    }
+
+    #[test]
+    fn router_faults_are_not_outages() {
+        let ok = Some(5.0);
+        let c = Check { gateway_ms: ok, ..Check::default() };
+        assert_eq!(connection(&c), Connection::Outage);
+        assert_eq!(connection(&Check::default()), Connection::LocalFault);
+        assert_eq!(connection(&Check { inet_b_ms: ok, dns_ms: ok, ..Check::default() }), Connection::Online);
+    }
+
+    /// Hourly episodes for `days` days, slow where `slow(day, hour)` says so.
+    fn history(days: i64, slow: impl Fn(i64, i8) -> bool) -> Vec<Episode> {
+        let start = crate::day_start(1_790_000_000);
+        (0..days * 24)
+            .map(|h| {
+                let ts = start + h * 3600;
+                let verdict = if slow(h / 24, local(ts).hour()) { Verdict::Slow } else { Verdict::Normal };
+                Episode { ts, verdict }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_repeating_time_of_day_is_suspicious() {
+        let evenings = history(4, |_, hour| (19..22).contains(&hour));
+        assert_eq!(
+            summarize(&evenings),
+            Summary::SuspectedThrottling { from_hour: 19, to_hour: 22, days: 4 }
+        );
+        let suspected = |slow: fn(i64, i8) -> bool| match summarize(&history(5, slow)) {
+            Summary::SuspectedThrottling { from_hour, to_hour, .. } => Some((from_hour, to_hour)),
+            _ => None,
+        };
+        assert_eq!(suspected(|_, hour| (14..23).contains(&hour)), Some((14, 23)));
+        assert_eq!(suspected(|_, hour| hour == 20), Some((20, 21)));
+        // Two nights across midnight touch three dates but are still two nights.
+        assert_eq!(suspected(|day, hour| (day < 2 && hour >= 22) || ((1..3).contains(&day) && hour < 2)), None);
+        assert_eq!(summarize(&history(4, |day, _| day == 1)), Summary::OccasionallySlow);
+        assert_eq!(summarize(&history(4, |_, _| true)), Summary::MostlySlow);
+        assert_eq!(summarize(&history(4, |_, _| false)), Summary::Normal);
+        assert!(matches!(summarize(&history(2, |_, _| true)), Summary::NotEnoughData { .. }));
+    }
+}

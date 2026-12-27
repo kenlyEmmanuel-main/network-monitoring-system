@@ -4,6 +4,32 @@ A real-time, 24/7 zero-data-loss internet traffic monitoring, bandwidth auditing
 
 > *Note: Yes, this project was vibe-coded! Don't judge me — I built this strictly for the purpose of gathering empirical evidence of ISP bandwidth throttling for dispute resolution.*
 
+
+## Native Rust version
+
+`nms` records connection checks every 30 seconds and a speed test every hour. `nms-window` shows the results. Neither opens a network port.
+
+```bash
+cargo build --release
+install -Dm755 -t ~/.local/bin target/release/nms target/release/nms-window
+install -Dm644 packaging/nms.service ~/.config/systemd/user/nms.service
+systemctl --user enable --now nms
+```
+
+| Command | Purpose |
+|---|---|
+| `nms status` | Current connection and latest tests |
+| `nms test` | Run a speed test now |
+| `nms report --days 30` | Summary by hour and by upstream network |
+| `nms export --dir ~/Downloads` | Save CSV files |
+| `nms-window` | Open the window |
+
+Settings are in `~/.config/nms/config.toml`; run `systemctl --user restart nms` after changing them. Data is in `~/.local/share/nms/nms.db`.
+
+Wi-Fi tests are judged against half of the negotiated Wi-Fi rate or the plan speed, whichever is lower. Results can show repeated slowdowns, but cannot tell deliberate throttling from congestion.
+
+The rest of this document describes the original Python version.
+
 ---
 
 ## Project Purpose: Why This Was Built

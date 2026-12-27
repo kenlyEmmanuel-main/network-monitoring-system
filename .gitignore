@@ -23,3 +23,6 @@ DEPLOYMENT.md
 # Agent Customizations
 .agents/
 .agent/
+
+# Rust build output
+/target

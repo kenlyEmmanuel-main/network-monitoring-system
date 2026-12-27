@@ -1,0 +1,12 @@
+[Unit]
+Description=Internet speed and outage recorder
+
+[Service]
+ExecStart=%h/.local/bin/nms run
+Restart=on-failure
+RestartSec=30
+Nice=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
