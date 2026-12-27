@@ -261,17 +261,28 @@ fn show_checks(ui: &Main, cfg: &Config, checks: &[Check], now: i64) {
     let max_gap = cfg.max_check_gap();
     let day = &checks[checks.partition_point(|c| c.ts < now - DAY)..];
     let online = day.iter().filter(|c| verdict::connection(c) == Connection::Online).count();
+    let last = checks.last().filter(|c| now - c.ts <= max_gap);
     ui.set_online(if day.is_empty() {
         reading("—", "No data", Tone::Muted, 0.0)
     } else {
         let share = online as f64 / day.len() as f64;
         // Never round a day with faults up to 100.
         let percent = if online == day.len() { "100".into() } else { format!("{:.1}", (share * 1000.0).floor() / 10.0) };
-        let (word, tone) = if online == day.len() { ("Clear", Tone::Ok) } else { ("Faults", Tone::Warning) };
+        let word = match verdict::faults(day, max_gap).len() {
+            0 => "No faults".into(),
+            1 => "1 fault".into(),
+            n => format!("{n} faults"),
+        };
+        // Coloured as a warning only while the fault lasts; past ones are just counted.
+        let tone = if last.is_some_and(|c| verdict::connection(c) != Connection::Online) {
+            Tone::Warning
+        } else if online == day.len() {
+            Tone::Ok
+        } else {
+            Tone::Plain
+        };
         reading(percent, word, tone, share)
     });
-
-    let last = checks.last().filter(|c| now - c.ts <= max_gap);
     ui.set_alert(if last.is_some() { "" } else { "Readings are out of date" }.into());
     ui.set_last_check(checks.last().map_or("Never".into(), |c| {
         let ago = now - c.ts;
