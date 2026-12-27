@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Network Monitor
+Comment=Internet speed, response and outages
+Exec=nms-window
+Icon=nms-window
+Terminal=false
+Categories=Network;Monitor;
+Keywords=internet;speed;ISP;throttling;
+StartupNotify=true

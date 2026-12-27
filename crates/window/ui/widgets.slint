@@ -1,0 +1,364 @@
+// Building blocks in the style of Garrison's "Matrix Amber" theme.
+
+export enum Tone { plain, accent, ok, warning, danger, muted }
+
+export global Theme {
+    out property <color> surface: #0e0c10;
+    out property <color> raised: #1c1a1f;
+    out property <color> text: #ededf0;
+    out property <color> dim: #b8b8be;
+    out property <color> muted: #96969c;
+    out property <color> accent: #ffb454;
+    out property <color> ok: #7fd6a4;
+    out property <color> warning: #ff7f50;
+    out property <color> danger: #ff4d5e;
+    out property <color> line: #d8d8dc;
+    out property <color> hair: #ffffff1a;
+    out property <color> border: #ffffff38;
+    out property <color> track: #ffffff1c;
+    out property <color> hover: #ffffff12;
+
+    public pure function tone(t: Tone) -> color {
+        t == Tone.accent ? accent : t == Tone.ok ? ok : t == Tone.warning ? warning
+            : t == Tone.danger ? danger : t == Tone.muted ? muted : text
+    }
+}
+
+export component Label inherits Text {
+    color: Theme.text;
+    font-size: 13px;
+    vertical-alignment: center;
+}
+
+export component Note inherits Text {
+    color: Theme.dim;
+    font-family: "Noto Sans";
+    font-size: 12px;
+    vertical-alignment: center;
+    wrap: word-wrap;
+}
+
+export component Hairline inherits Rectangle {
+    height: 1px;
+    background: Theme.hair;
+}
+
+// Pointer, keyboard focus and focus ring shared by the clickable controls.
+component Clickable inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <length> ring: 6px;
+    out property <bool> hovered: touch.has-hover && root.enabled;
+    out property <bool> pressed: touch.pressed;
+    callback clicked();
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == "\n") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+    @children
+    if focus.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: Theme.accent;
+        border-radius: root.ring;
+    }
+}
+
+export component Action inherits Clickable {
+    in property <string> text;
+    in property <bool> suggested;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+    height: 28px;
+    width: label.preferred-width + 24px;
+    border-width: 1px;
+    border-radius: 6px;
+    border-color: !root.enabled ? Theme.hair : root.suggested ? Theme.accent : Theme.border;
+    background: root.pressed ? #ffffff1f : root.hovered ? Theme.hover : transparent;
+    label := Label {
+        text: root.text;
+        color: !root.enabled ? Theme.muted : root.suggested ? Theme.accent : Theme.text;
+        horizontal-alignment: center;
+    }
+}
+
+export component Toggle inherits Clickable {
+    in property <bool> checked;
+    in property <string> label;
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { root.clicked(); }
+    width: 36px;
+    height: 18px;
+    border-radius: 6px;
+    background: !root.enabled ? Theme.hair : root.checked ? Theme.accent : #ffffff2e;
+    Rectangle {
+        x: root.checked ? 18px : 2px;
+        y: 2px;
+        width: 16px;
+        height: 14px;
+        border-radius: 5px;
+        background: root.enabled ? white : Theme.muted;
+        animate x { duration: 100ms; }
+    }
+}
+
+export component Tab inherits Clickable {
+    in property <string> text;
+    in property <bool> current;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-item-selected: root.current;
+    accessible-action-default => { root.clicked(); }
+    height: 28px;
+    width: label.preferred-width + 24px;
+    border-radius: 6px;
+    background: root.current || root.hovered ? Theme.hover : transparent;
+    label := Label {
+        text: root.text;
+        color: root.current ? Theme.accent : Theme.dim;
+        horizontal-alignment: center;
+    }
+}
+
+// One segmented control; the current segment is outlined in the accent colour.
+export component Segments inherits Rectangle {
+    in property <[string]> options;
+    in property <int> current;
+    callback picked(int);
+    height: 32px;
+    border-width: 1px;
+    border-radius: 6px;
+    border-color: Theme.border;
+    HorizontalLayout {
+        for option[index] in root.options: Clickable {
+            horizontal-stretch: 1;
+            preferred-width: 0px;
+            accessible-role: radio-button;
+            accessible-label: option;
+            accessible-checked: index == root.current;
+            accessible-action-default => { root.picked(index); }
+            border-radius: 6px;
+            border-width: index == root.current ? 1px : 0px;
+            border-color: Theme.accent;
+            background: index == root.current ? #ffffff14 : self.hovered ? Theme.hover : transparent;
+            clicked => { root.picked(index); }
+            Label {
+                text: option;
+                color: index == root.current ? Theme.accent : Theme.dim;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
+export component Meter inherits Rectangle {
+    in property <float> fraction;
+    in property <Tone> tone: Tone.accent;
+    in property <string> label;
+    property <int> blocks: 24;
+    // Any positive value lights at least one block.
+    property <int> lit: root.fraction <= 0 ? 0 : clamp(round(root.fraction * root.blocks), 1, root.blocks);
+    property <length> step: (self.width + 2px) / root.blocks;
+    accessible-role: progress-indicator;
+    accessible-label: root.label;
+    accessible-value: round(clamp(root.fraction, 0, 1) * 100);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 100;
+    height: 12px;
+    for index in root.blocks: Rectangle {
+        x: round(index * root.step / 1px) * 1px;
+        width: round((index + 1) * root.step / 1px) * 1px - self.x - 2px;
+        height: 100%;
+        background: index < root.lit ? Theme.tone(root.tone) : Theme.track;
+    }
+}
+
+export component Stat inherits VerticalLayout {
+    in property <string> title;
+    in property <string> value;
+    in property <string> unit;
+    in property <string> word;
+    in property <Tone> tone;
+    in property <Tone> meter-tone: root.tone;
+    in property <float> fraction;
+    in property <bool> narrow;
+    in property <bool> big;
+    padding-top: 10px;
+    padding-bottom: 12px;
+    padding-right: 22px;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 8px;
+        Label { text: root.title; color: Theme.dim; }
+        if root.narrow: Label { text: root.word; color: Theme.tone(root.tone); overflow: elide; horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        height: 48px;
+        Label { text: root.value; font-size: root.narrow ? 26px : root.big ? 44px : 33px; vertical-alignment: bottom; }
+        Label { text: root.unit; color: Theme.dim; font-size: root.narrow ? 13px : root.big ? 22px : 13px; vertical-alignment: bottom; }
+        if !root.narrow: Label { text: root.word; color: Theme.tone(root.tone); vertical-alignment: bottom; overflow: elide; horizontal-stretch: 1; }
+        if root.narrow: Rectangle { horizontal-stretch: 1; }
+    }
+    Meter { fraction: root.fraction; tone: root.meter-tone; label: root.title; }
+}
+
+export component Heading inherits VerticalLayout {
+    in property <string> text;
+    in property <string> word;
+    in property <Tone> tone: Tone.accent;
+    padding-top: 11px;
+    padding-bottom: 6px;
+    HorizontalLayout {
+        spacing: 12px;
+        Label { text: root.text; }
+        Label { text: root.word; color: Theme.tone(root.tone); horizontal-stretch: 1; overflow: elide; }
+    }
+}
+
+// A title, a short note after it, and a value or control at the end.
+export component Row inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    in property <string> value;
+    in property <Tone> tone;
+    in property <bool> first;
+    Hairline { background: root.first ? transparent : Theme.hair; }
+    HorizontalLayout {
+        min-height: 36px;
+        padding-top: 4px;
+        padding-bottom: 4px;
+        Label { text: root.title; color: Theme.dim; }
+        Rectangle { width: 12px; }
+        if root.note != "": HorizontalLayout {
+            horizontal-stretch: 1;
+            padding-right: 12px;
+            Note { text: root.note; }
+        }
+        if root.note == "": Rectangle { horizontal-stretch: 1; }
+        if root.value != "": Label { text: root.value; color: Theme.tone(root.tone); horizontal-alignment: right; }
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            @children
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    in property <length> field-width: 110px;
+    callback edited();
+    callback accepted();
+    width: root.field-width;
+    height: 30px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-radius: 6px;
+    border-color: input.has-focus ? Theme.accent : Theme.border;
+    clip: true;
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: 100%;
+        single-line: true;
+        color: Theme.text;
+        font-size: 13px;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: #1a1206;
+        vertical-alignment: center;
+        horizontal-alignment: right;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        edited => { root.edited(); }
+        accepted => { root.accepted(); }
+    }
+}
+
+// Lines are SVG paths in pixels of the graph's own size.
+export component Graph inherits Rectangle {
+    in property <string> area;
+    in property <string> line;
+    in property <string> second;
+    in property <float> limit;
+    in property <string> scale;
+    in property <string> empty;
+    in property <string> label;
+    accessible-role: image;
+    accessible-label: root.label + ". " + (root.line == "" ? root.empty : root.scale);
+    clip: true;
+    for quarter in 4: Rectangle { y: root.height * (quarter + 1) / 4 - 1px; height: 1px; background: Theme.hair; }
+    if root.line != "": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        commands: root.area;
+        fill: Theme.accent.with-alpha(0.14);
+    }
+    if root.second != "": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        commands: root.second;
+        stroke: Theme.line;
+        stroke-width: 1.5px;
+    }
+    if root.line != "": Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        commands: root.line;
+        stroke: Theme.accent;
+        stroke-width: 1.5px;
+    }
+    if root.limit > 0: Rectangle { y: root.height * root.limit; height: 1px; background: Theme.danger; }
+    if root.line == "": Note { text: root.empty; horizontal-alignment: center; }
+}
+
+// Two columns with a hairline between them. Children read `left-width` and place themselves
+// with `right-x` and `right-y`; both columns are stacked when there is little room.
+export component Page inherits Flickable {
+    in property <length> left-height;
+    in property <length> right-height;
+    in property <float> share: 0.6;
+    property <length> inner: self.width - 44px;
+    out property <bool> stacked: self.width < 760px;
+    out property <length> left-x: 22px;
+    out property <length> left-width: root.stacked ? root.inner : (root.inner - 45px) * root.share;
+    out property <length> right-x: root.stacked ? 22px : 22px + root.left-width + 45px;
+    out property <length> right-width: root.stacked ? root.inner : root.inner - 45px - root.left-width;
+    out property <length> right-y: root.stacked ? root.left-height : 0px;
+    public function scroll(by: length) {
+        root.content-y = clamp(root.content-y - by, root.height - root.content-height, 0px);
+    }
+    content-width: self.width;
+    content-height: max(self.height, (root.stacked ? root.left-height + root.right-height : max(root.left-height, root.right-height)) + 16px);
+    if !root.stacked: Rectangle {
+        x: 22px + root.left-width + 22px;
+        y: 0px;
+        width: 1px;
+        height: root.content-height;
+        background: Theme.hair;
+    }
+    @children
+}

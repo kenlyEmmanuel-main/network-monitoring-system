@@ -1,0 +1,353 @@
+import { ListView, Palette } from "std-widgets.slint";
+import { Theme, Tone, Label, Note, Hairline, Action, Toggle, Tab, Segments, Stat, Heading, Row, Field, Graph, Page } from "widgets.slint";
+
+export { Tone }
+
+export struct TestRow { time: string, speed: string, server: string, link: string, verdict: string, tone: Tone }
+export struct FaultRow { when: string, length: string, kind: string, tone: Tone }
+export struct Reading { value: string, word: string, tone: Tone, fraction: float }
+export struct Settings { provider: string, plan: string, verified: bool, slow: string, interval: string, length: string, cap: string }
+
+component Cell inherits Label {
+    in property <length> column;
+    width: root.column;
+    overflow: elide;
+}
+
+export component Main inherits Window {
+    title: "Network Monitor";
+    icon: @image-url("../../../packaging/nms-window.svg");
+    preferred-width: 1248px;
+    preferred-height: 650px;
+    min-width: 520px;
+    min-height: 420px;
+    background: Theme.surface;
+    default-font-family: "Departure Mono";
+    default-font-size: 13px;
+
+    in property <Reading> speed;
+    in property <Reading> response;
+    in property <Reading> online;
+    in property <string> summary;
+    in property <Tone> summary-tone;
+    in property <string> alert;
+    in property <string> message;
+    in property <Tone> message-tone;
+
+    in property <bool> recording;
+    in property <string> recorder-note;
+    in property <string> next-test;
+    in property <string> data-today;
+    in property <string> last-check;
+    in property <bool> testing;
+
+    in-out property <int> page;
+    in-out property <int> range;
+    in property <string> speed-line;
+    in property <string> speed-area;
+    in property <string> speed-empty;
+    in property <string> response-empty;
+    in property <string> speed-scale;
+    in property <float> speed-limit;
+    in property <string> response-line;
+    in property <string> response-area;
+    in property <string> router-line;
+    in property <string> response-scale;
+    out property <length> graph-width: overview.left-width;
+    out property <length> graph-height: 170px;
+    out property <length> response-width: details.left-width;
+    out property <length> response-height: 120px;
+
+    in property <string> router;
+    in property <string> internet-a;
+    in property <string> internet-b;
+    in property <string> dns;
+    in property <string> link;
+    in property <string> signal;
+    in property <Tone> signal-tone;
+    in property <string> link-rate;
+    in property <string> upstream;
+    in property <string> broken;
+    in property <Tone> broken-tone;
+    in property <[FaultRow]> faults;
+    in property <[TestRow]> tests;
+
+    in-out property <Settings> form;
+    in-out property <bool> changed-form;
+
+    callback refresh();
+    callback run-test();
+    callback export();
+    callback toggle-recorder();
+    callback save();
+    callback discard();
+    callback minimize();
+    callback maximize();
+    callback quit();
+
+    property <bool> narrow: self.width < 760px;
+
+    function scroll(by: length) {
+        if (root.page == 0) { overview.scroll(by); }
+        if (root.page == 1) { list.content-y = clamp(list.content-y - by, min(0px, list.visible-height - list.content-height), 0px); }
+        if (root.page == 2) { details.scroll(by); }
+        if (root.page == 3) { settings.scroll(by); }
+    }
+
+    init => { Palette.color-scheme = ColorScheme.dark; keys.focus(); }
+    // The focused control may be on the page that was just hidden.
+    changed page => { keys.focus(); }
+    changed graph-width => { root.refresh(); }
+    changed response-width => { root.refresh(); }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if (event.modifiers.control && event.text >= "1" && event.text <= "4") {
+                root.page = event.text.to-float() - 1;
+                return accept;
+            }
+            if (event.text == Key.DownArrow) { root.scroll(60px); return accept; }
+            if (event.text == Key.UpArrow) { root.scroll(-60px); return accept; }
+            if (event.text == Key.PageDown) { root.scroll(400px); return accept; }
+            if (event.text == Key.PageUp) { root.scroll(-400px); return accept; }
+            reject
+        }
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            HorizontalLayout {
+                height: 48px;
+                padding-left: root.narrow ? 10px : 22px;
+                padding-right: 12px;
+                spacing: 4px;
+                if !root.narrow: Label { text: "Network"; }
+                if !root.narrow: Rectangle { width: 14px; }
+                for name[index] in ["Overview", "History", "Connection", "Settings"]: VerticalLayout {
+                    alignment: center;
+                    Tab { text: name; current: root.page == index; clicked => { root.page = index; } }
+                }
+                TouchArea {
+                    horizontal-stretch: 1;
+                    double-clicked => { root.maximize(); }
+                    if root.alert != "" && !root.narrow: Note { text: root.alert; color: Theme.warning; horizontal-alignment: right; }
+                }
+                for glyph[index] in ["M 0 3 L 5 8 L 10 3", "M 5 0 L 10 5 L 5 10 L 0 5 Z", "M 0 0 L 10 10 M 10 0 L 0 10"]: TouchArea {
+                    width: 34px;
+                    accessible-role: button;
+                    accessible-label: index == 0 ? "Minimize" : index == 1 ? "Maximize" : "Close";
+                    accessible-action-default => { self.clicked(); }
+                    clicked => {
+                        if (index == 0) { root.minimize(); } else if (index == 1) { root.maximize(); } else { root.quit(); }
+                    }
+                    Rectangle { width: 28px; height: 28px; border-radius: 6px; background: parent.has-hover ? Theme.hover : transparent; }
+                    Path {
+                        width: 10px;
+                        height: 10px;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        commands: glyph;
+                        stroke: Theme.dim;
+                        stroke-width: 1px;
+                    }
+                }
+            }
+            Hairline { }
+            if root.message != "": VerticalLayout {
+                padding-left: 22px;
+                padding-right: 22px;
+                Note { height: 30px; text: root.message; color: Theme.tone(root.message-tone); wrap: no-wrap; overflow: elide; }
+                Hairline { }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                clip: true;
+
+                overview := Page {
+                    visible: root.page == 0;
+                    width: 100%;
+                    height: 100%;
+                    left-height: strip.preferred-height + main-left.preferred-height;
+                    right-height: main-right.preferred-height + (self.stacked ? 0px : strip.preferred-height);
+                    // Covers the column line behind the strip.
+                    Rectangle { x: 0px; y: 0px; width: 100%; height: strip.preferred-height; background: Theme.surface; }
+                    strip := VerticalLayout {
+                        x: 22px;
+                        y: 0px;
+                        width: root.width - 44px;
+                        height: self.preferred-height;
+                        HorizontalLayout {
+                            Stat { width: (root.width - 44px) * 0.4; title: "Download"; big: true; narrow: root.narrow; value: root.speed.value; unit: "Mbps"; word: root.speed.word; tone: root.speed.tone; fraction: root.speed.fraction; meter-tone: Tone.accent; }
+                            Rectangle { width: 1px; background: Theme.hair; }
+                            Rectangle { width: 22px; }
+                            Stat { width: ((root.width - 44px) * 0.6 - 46px) / 2; title: "Ping"; narrow: root.narrow; value: root.response.value; unit: "ms"; word: root.response.word; tone: root.response.tone; fraction: root.response.fraction; meter-tone: Tone.plain; }
+                            Rectangle { width: 1px; background: Theme.hair; }
+                            Rectangle { width: 22px; }
+                            Stat { width: ((root.width - 44px) * 0.6 - 46px) / 2; title: "Online"; narrow: root.narrow; value: root.online.value; unit: "% 24 h"; word: root.online.word; tone: root.online.tone; fraction: root.online.fraction; }
+                        }
+                        Hairline { }
+                    }
+                    main-left := VerticalLayout {
+                        x: overview.left-x;
+                        y: strip.preferred-height;
+                        width: overview.left-width;
+                        height: self.preferred-height;
+                        Heading { text: "Speed"; word: root.speed-scale; tone: Tone.muted; }
+                        Graph {
+                            height: root.graph-height;
+                            label: "Download speed";
+                            line: root.speed-line;
+                            area: root.speed-area;
+                            limit: root.speed-limit;
+                            scale: root.speed-scale;
+                            empty: root.speed-empty;
+                        }
+                        Rectangle { height: 12px; }
+                        Segments { options: ["24 hours", "7 days", "30 days"]; current: root.range; picked(index) => { root.range = index; root.refresh(); } }
+                        Rectangle { height: 12px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Action { text: root.testing ? "Testing" : "Test now"; suggested: true; enabled: !root.testing; clicked => { root.run-test(); } }
+                            Action { text: "Export CSV"; clicked => { root.export(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                    main-right := VerticalLayout {
+                        x: overview.right-x;
+                        y: overview.stacked ? overview.left-height : strip.preferred-height;
+                        width: overview.right-width;
+                        height: self.preferred-height;
+                        Heading { text: "Recorder"; word: root.recording ? "Recording" : "Stopped"; tone: root.recording ? Tone.ok : Tone.warning; }
+                        Row { first: true; title: "Record"; note: root.recorder-note; Toggle { label: "Record"; checked: root.recording; clicked => { root.toggle-recorder(); } } }
+                        Row { title: "Last check"; value: root.last-check; }
+                        Row { title: "Next speed test"; value: root.next-test; }
+                        Row { title: "Test data today"; value: root.data-today; }
+                        Heading { text: "Last 30 days"; }
+                        Note { text: root.summary; color: Theme.tone(root.summary-tone); }
+                    }
+                }
+
+                VerticalLayout {
+                    visible: root.page == 1;
+                    padding-left: 22px;
+                    padding-right: 22px;
+                    HorizontalLayout {
+                        padding-top: 11px;
+                        padding-bottom: 8px;
+                        Label { text: "Speed tests"; horizontal-stretch: 1; }
+                        Segments { width: 270px; options: ["24 hours", "7 days", "30 days"]; current: root.range; picked(index) => { root.range = index; root.refresh(); } }
+                    }
+                    HorizontalLayout {
+                        height: 30px;
+                        spacing: 12px;
+                        for title[index] in ["Time", "Speed", "Server", "Link", "Result"]: Cell {
+                            text: title;
+                            color: Theme.muted;
+                            column: [110px, 90px, 90px, 50px, 200px][index];
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    list := ListView {
+                        vertical-stretch: 1;
+                        for test in root.tests: VerticalLayout {
+                            Hairline { }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 12px;
+                                Cell { column: 110px; text: test.time; }
+                                Cell { column: 90px; text: test.speed; }
+                                Cell { column: 90px; text: test.server; color: Theme.dim; }
+                                Cell { column: 50px; text: test.link; color: Theme.dim; }
+                                Label { text: test.verdict; color: Theme.tone(test.tone); overflow: elide; horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                    if root.tests.length == 0: Note { height: 60px; text: "No speed tests in this period."; }
+                }
+
+                details := Page {
+                    visible: root.page == 2;
+                    width: 100%;
+                    height: 100%;
+                    left-height: details-left.preferred-height;
+                    right-height: details-right.preferred-height;
+                    details-left := VerticalLayout {
+                        x: details.left-x;
+                        y: 0px;
+                        width: details.left-width;
+                        height: self.preferred-height;
+                        Heading { text: "Response, last hour"; word: root.response-scale; tone: Tone.muted; }
+                        Graph {
+                            height: root.response-height;
+                            label: "Response time";
+                            line: root.response-line;
+                            area: root.response-area;
+                            second: root.router-line;
+                            scale: root.response-scale;
+                            empty: root.response-empty;
+                        }
+                        Rectangle { height: 8px; }
+                        Row { first: true; title: "Internet"; note: "Cloudflare. Amber line."; value: root.internet-a; }
+                        Row { title: "Internet"; note: "Google"; value: root.internet-b; }
+                        Row { title: "Router"; note: "White line. Above about 20 ms points to Wi-Fi."; value: root.router; }
+                        Row { title: "DNS"; note: "Finding addresses. Often remembered."; value: root.dns; }
+                    }
+                    details-right := VerticalLayout {
+                        x: details.right-x;
+                        y: details.right-y;
+                        width: details.right-width;
+                        height: self.preferred-height;
+                        Heading { text: "Link"; }
+                        Row { first: true; title: "Connected by"; value: root.link; }
+                        Row { title: "Wi-Fi signal"; value: root.signal; tone: root.signal-tone; }
+                        Row { title: "Link rate"; note: "At the last test"; value: root.link-rate; }
+                        Row { title: "Network used"; note: root.upstream; }
+                        Row { title: "Broken downloads"; note: "30 days"; value: root.broken; tone: root.broken-tone; }
+                        Heading { text: "Faults, last 7 days"; }
+                        if root.faults.length == 0: Note { text: "None recorded."; }
+                        for fault[index] in root.faults: Row { first: index == 0; title: fault.when; note: fault.kind; value: fault.length; tone: fault.tone; }
+                    }
+                }
+
+                settings := Page {
+                    visible: root.page == 3;
+                    width: 100%;
+                    height: 100%;
+                    share: 0.5;
+                    left-height: settings-left.preferred-height;
+                    right-height: settings-right.preferred-height;
+                    settings-left := VerticalLayout {
+                        x: settings.left-x;
+                        y: 0px;
+                        width: settings.left-width;
+                        height: self.preferred-height;
+                        Heading { text: "Internet plan"; }
+                        Row { first: true; title: "Provider"; Field { label: "Provider"; field-width: 170px; text <=> root.form.provider; edited => { root.changed-form = true; } accepted => { root.save(); } } }
+                        Row { title: "Plan speed"; note: "Mbps"; Field { label: "Plan speed in Mbps"; text <=> root.form.plan; edited => { root.changed-form = true; } accepted => { root.save(); } } }
+                        Row { title: "Speed confirmed"; note: "Checked with the provider"; Toggle { label: "Speed confirmed"; checked: root.form.verified; clicked => { root.form.verified = !root.form.verified; root.changed-form = true; } } }
+                        Row { title: "Slow below"; note: "% of the expected speed"; Field { label: "Slow below, percent"; text <=> root.form.slow; edited => { root.changed-form = true; } accepted => { root.save(); } } }
+                        Note { text: "Changing these judges past tests again. Measurements are never altered."; }
+                    }
+                    settings-right := VerticalLayout {
+                        x: settings.right-x;
+                        y: settings.right-y;
+                        width: settings.right-width;
+                        height: self.preferred-height;
+                        Heading { text: "Speed tests"; }
+                        Row { first: true; title: "Test every"; note: "minutes"; Field { label: "Test every, minutes"; text <=> root.form.interval; edited => { root.changed-form = true; } accepted => { root.save(); } } }
+                        Row { title: "Test length"; note: "seconds"; Field { label: "Test length, seconds"; text <=> root.form.length; edited => { root.changed-form = true; } accepted => { root.save(); } } }
+                        Row { title: "Daily limit"; note: "GB, automatic tests only"; Field { label: "Daily limit, GB"; text <=> root.form.cap; edited => { root.changed-form = true; } accepted => { root.save(); } } }
+                        Rectangle { height: 12px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Action { text: "Save"; suggested: true; enabled: root.changed-form; clicked => { root.save(); } }
+                            Action { text: "Discard"; enabled: root.changed-form; clicked => { root.discard(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

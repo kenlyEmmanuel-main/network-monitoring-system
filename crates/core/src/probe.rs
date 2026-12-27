@@ -146,7 +146,7 @@ fn download(url: &str, length: Duration) -> Download {
                 (seen, progress) = (total, Instant::now());
             }
         }
-        stalled = progress.elapsed() >= STALL;
+        stalled = progress.elapsed() >= STALL.min(length.saturating_sub(RAMP_UP) / 2);
         result.window_bytes = count.load(Ordering::Relaxed) - before;
         result.window_ms = window_start.elapsed().as_millis() as u64;
         stop.store(true, Ordering::Relaxed);

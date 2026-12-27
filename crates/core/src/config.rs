@@ -4,25 +4,7 @@ use serde::Deserialize;
 
 use crate::Result;
 
-const TEMPLATE: &str = r#"# Network monitor settings. Restart the collector after editing.
-provider = "GTSI"
-
-# Speed promised by the subscribed plan. Verdicts are recalculated from the raw
-# measurements whenever this changes.
-plan_mbps = 300.0
-plan_verified = false
-
-# A test is slow below this fraction of the expected speed.
-slow_fraction = 0.5
-
-check_interval_secs = 30
-test_interval_mins = 60
-test_secs = 5
-# Automatic tests stop for the day at this much downloaded data.
-daily_cap_mb = 5000
-"#;
-
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub provider: String,
@@ -37,7 +19,16 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        toml::from_str(TEMPLATE).expect("built-in config is valid")
+        Self {
+            provider: "GTSI".into(),
+            plan_mbps: 300.0,
+            plan_verified: false,
+            slow_fraction: 0.5,
+            check_interval_secs: 30,
+            test_interval_mins: 60,
+            test_secs: 5,
+            daily_cap_mb: 5000,
+        }
     }
 }
 
@@ -46,20 +37,80 @@ impl Config {
     pub fn load() -> Result<Self> {
         let path = config_path()?;
         if !path.exists() {
-            std::fs::create_dir_all(path.parent().expect("config path has a parent"))?;
-            std::fs::write(&path, TEMPLATE)?;
+            Self::default().save()?;
         }
         let cfg: Self = toml::from_str(&std::fs::read_to_string(&path)?)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        if cfg.plan_mbps <= 0.0
-            || !(0.0..=1.0).contains(&cfg.slow_fraction)
-            || cfg.check_interval_secs == 0
-            || cfg.test_interval_mins == 0
-            || cfg.test_secs < 2
-        {
-            return Err(format!("{}: a setting is out of range", path.display()).into());
-        }
+        cfg.validate().map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(cfg)
+    }
+
+    /// Replaces the config file. The running recorder picks the change up by itself.
+    pub fn save(&self) -> Result<()> {
+        self.validate()?;
+        let path = config_path()?;
+        std::fs::create_dir_all(path.parent().expect("config path has a parent"))?;
+        let draft = path.with_extension("toml.new");
+        std::fs::write(&draft, self.to_toml())?;
+        std::fs::rename(&draft, &path)?;
+        Ok(())
+    }
+
+    /// Longest expected time between two checks, in seconds: a slow test, the wait before its
+    /// repeat and the repeat itself all hold up checking.
+    pub fn max_check_gap(&self) -> i64 {
+        (self.check_interval_secs + 2 * self.test_secs + 110) as i64
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.provider.trim().is_empty() {
+            return Err("the provider needs a name");
+        }
+        if !(1.0..=100_000.0).contains(&self.plan_mbps) {
+            return Err("plan speed must be between 1 and 100000 Mbps");
+        }
+        if !(0.05..=0.95).contains(&self.slow_fraction) {
+            return Err("the slow limit must be between 5 and 95%");
+        }
+        if !(5..=3600).contains(&self.check_interval_secs) {
+            return Err("the check interval must be between 5 and 3600 seconds");
+        }
+        if !(5..=1440).contains(&self.test_interval_mins) {
+            return Err("the test interval must be between 5 and 1440 minutes");
+        }
+        if !(2..=60).contains(&self.test_secs) {
+            return Err("test length must be between 2 and 60 seconds");
+        }
+        if self.daily_cap_mb > 10_000_000 {
+            return Err("the daily limit must be at most 10000 GB");
+        }
+        Ok(())
+    }
+
+    fn to_toml(&self) -> String {
+        format!(
+            "# Network monitor settings. Changes apply from the next check.\n\
+             provider = {}\n\n\
+             # Speed promised by the subscribed plan. Verdicts are recalculated from the raw\n\
+             # measurements whenever this changes.\n\
+             plan_mbps = {:?}\n\
+             plan_verified = {}\n\n\
+             # A test is slow below this fraction of the expected speed.\n\
+             slow_fraction = {:?}\n\n\
+             check_interval_secs = {}\n\
+             test_interval_mins = {}\n\
+             test_secs = {}\n\
+             # Automatic tests stop for the day at this much downloaded data.\n\
+             daily_cap_mb = {}\n",
+            toml::Value::String(self.provider.clone()),
+            self.plan_mbps,
+            self.plan_verified,
+            self.slow_fraction,
+            self.check_interval_secs,
+            self.test_interval_mins,
+            self.test_secs,
+            self.daily_cap_mb,
+        )
     }
 }
 
@@ -77,4 +128,30 @@ pub fn config_path() -> Result<PathBuf> {
 
 pub fn data_dir() -> Result<PathBuf> {
     xdg("XDG_DATA_HOME", ".local/share")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn written_settings_read_back_unchanged() {
+        let cfg = Config {
+            provider: "A \"quoted\" \\ name\n# not a comment".into(),
+            plan_mbps: 299.5,
+            plan_verified: true,
+            slow_fraction: 0.35,
+            ..Config::default()
+        };
+        assert_eq!(toml::from_str::<Config>(&cfg.to_toml()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn unusable_settings_are_refused() {
+        for plan_mbps in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert!(Config { plan_mbps, ..Config::default() }.validate().is_err());
+        }
+        assert!(Config { check_interval_secs: 0, ..Config::default() }.validate().is_err());
+        assert!(Config::default().validate().is_ok());
+    }
 }

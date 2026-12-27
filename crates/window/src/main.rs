@@ -1,189 +1,158 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
 use nms_core::config::{self, Config};
-use nms_core::db::{Db, Test};
-use nms_core::verdict::{self, Connection, Verdict};
+use nms_core::db::{Check, Db, Test};
+use nms_core::verdict::{self, Connection, Summary, Verdict};
 use nms_core::{Result, day_start, local, now};
 use slint::{ModelRc, SharedString, Timer, TimerMode, VecModel};
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { Button, ComboBox, ListView, Palette } from "std-widgets.slint";
+slint::include_modules!();
 
-    export struct TestRow { time: string, speed: string, server: string, link: string, verdict: string, tone: int }
+const HOUR: i64 = 3600;
+const DAY: i64 = 24 * HOUR;
+const RANGES: [i64; 3] = [DAY, 7 * DAY, 30 * DAY];
 
-    component Tile inherits Rectangle {
-        in property <string> label;
-        in property <string> value;
-        in property <color> tone: Palette.foreground;
-        background: Palette.alternate-background;
-        border-radius: 8px;
-        VerticalLayout {
-            padding: 12px;
-            spacing: 4px;
-            Text { text: root.label; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
-            Text { text: root.value; color: root.tone; font-size: 18px; font-weight: 600; overflow: elide; }
-        }
-    }
-
-    export component Main inherits Window {
-        title: "Network Monitor";
-        preferred-width: 860px;
-        preferred-height: 640px;
-        min-width: 560px;
-        min-height: 480px;
-        background: Palette.background;
-
-        in property <string> connection;
-        in property <int> connection-tone;
-        in property <string> speed;
-        in property <string> usage;
-        in property <string> summary;
-        in property <string> note;
-        in property <string> chart-top;
-        in property <string> line;
-        in property <float> limit;
-        out property <length> plot-width: plot.width;
-        out property <length> plot-height: plot.height;
-        in property <bool> testing;
-        in property <[TestRow]> tests;
-        in-out property <int> range: 0;
-        callback refresh();
-        callback run-test();
-        callback export();
-
-        pure function tone(t: int) -> color {
-            t == 1 ? #2e9e5b : t == 2 ? #d64545 : t == 3 ? #c98a14 : Palette.foreground
-        }
-
-        VerticalLayout {
-            padding: 16px;
-            spacing: 12px;
-            HorizontalLayout {
-                spacing: 12px;
-                Tile { label: "Connection"; value: root.connection; tone: root.tone(root.connection-tone); }
-                Tile { label: "Latest test"; value: root.speed; }
-                Tile { label: "Test data today"; value: root.usage; }
-            }
-            Text { text: root.summary; color: Palette.foreground; font-size: 14px; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 8px;
-                ComboBox {
-                    model: ["Last 24 hours", "Last 7 days", "Last 30 days"];
-                    current-index <=> root.range;
-                    selected => { root.refresh(); }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Button { text: root.testing ? "Testing..." : "Test now"; enabled: !root.testing; clicked => { root.run-test(); } }
-                Button { text: "Export CSV"; clicked => { root.export(); } }
-            }
-            plot := Rectangle {
-                vertical-stretch: 1;
-                min-height: 160px;
-                changed width => { root.refresh(); }
-                changed height => { root.refresh(); }
-                background: Palette.alternate-background;
-                border-radius: 8px;
-                clip: true;
-                Path {
-                    width: 100%;
-                    height: 100%;
-                    viewbox-width: self.width / 1px;
-                    viewbox-height: self.height / 1px;
-                    commands: root.line;
-                    stroke: #3b82d6;
-                    stroke-width: 2px;
-                }
-                Rectangle { y: parent.height * root.limit; height: 1px; background: #d64545; visible: root.limit > 0; }
-                Text { x: 8px; y: 6px; text: root.chart-top; color: Palette.foreground; opacity: 0.65; font-size: 12px; }
-                Text { visible: root.line == ""; text: "No tests in this period"; color: Palette.foreground; opacity: 0.65; }
-            }
-            ListView {
-                vertical-stretch: 1;
-                min-height: 140px;
-                for t in root.tests: HorizontalLayout {
-                    height: 26px;
-                    spacing: 12px;
-                    Text { width: 130px; text: t.time; color: Palette.foreground; vertical-alignment: center; }
-                    Text { width: 90px; text: t.speed; color: Palette.foreground; horizontal-alignment: right; vertical-alignment: center; }
-                    Text { width: 80px; text: t.server; color: Palette.foreground; vertical-alignment: center; }
-                    Text { width: 50px; text: t.link; color: Palette.foreground; vertical-alignment: center; }
-                    Text { text: t.verdict; color: root.tone(t.tone); vertical-alignment: center; overflow: elide; }
-                }
-            }
-            Text { text: root.note; color: Palette.foreground; opacity: 0.65; font-size: 12px; wrap: word-wrap; }
-        }
-    }
+/// Programs started from the window, collected when they finish.
+#[derive(Default)]
+struct Jobs {
+    test: Option<Child>,
+    export: Option<Child>,
+    recorder: Option<Child>,
 }
 
-const RANGES: [i64; 3] = [86_400, 7 * 86_400, 30 * 86_400];
+/// `Some(success)` once the program in `slot` has finished.
+fn finished(slot: &mut Option<Child>) -> Option<bool> {
+    let status = slot.as_mut()?.try_wait().ok()??;
+    *slot = None;
+    Some(status.success())
+}
+
+/// Shows one line under the tabs; parser errors span several.
+fn say(ui: &Main, tone: Tone, text: impl AsRef<str>) {
+    ui.set_message(text.as_ref().lines().next().unwrap_or_default().into());
+    ui.set_message_tone(tone);
+}
 
 fn main() -> Result<()> {
     let ui = Main::new()?;
-    let testing: Rc<RefCell<Option<Child>>> = Rc::default();
-    let exporting: Rc<RefCell<Option<Child>>> = Rc::default();
+    slint::set_xdg_app_id("nms-window")?;
+    let jobs = Rc::new(RefCell::new(Jobs::default()));
 
     let refresh = {
-        let ui = ui.as_weak();
-        let testing = testing.clone();
-        let exporting = exporting.clone();
+        let (ui, jobs, failed) = (ui.as_weak(), jobs.clone(), Rc::new(Cell::new(false)));
         move || {
             let Some(ui) = ui.upgrade() else { return };
-            let mut child = testing.borrow_mut();
-            if let Some(Ok(Some(status))) = child.as_mut().map(Child::try_wait) {
-                *child = None;
-                ui.set_note(if status.success() { "Test finished." } else { "Test could not run; one may already be running." }.into());
-            }
-            ui.set_testing(child.is_some());
-            let mut export = exporting.borrow_mut();
-            if let Some(Ok(Some(status))) = export.as_mut().map(Child::try_wait) {
-                *export = None;
-                ui.set_note(if status.success() { "Saved nms-tests.csv and nms-checks.csv to Downloads." } else { "Export failed." }.into());
-            }
-            if let Err(e) = update(&ui) {
-                ui.set_summary(e.to_string().into());
+            collect_jobs(&ui, &mut jobs.borrow_mut());
+            match update(&ui) {
+                Ok(()) if failed.replace(false) => say(&ui, Tone::Muted, ""),
+                Ok(()) => {}
+                Err(e) => {
+                    failed.set(true);
+                    say(&ui, Tone::Danger, e.to_string());
+                }
             }
         }
     };
-    refresh();
     ui.on_refresh(refresh.clone());
 
-    ui.on_run_test({
-        let ui = ui.as_weak();
+    let on = |action: fn(&Main, &mut Jobs)| {
+        let (ui, jobs) = (ui.as_weak(), jobs.clone());
         move || {
-            let Some(ui) = ui.upgrade() else { return };
-            match collector().arg("test").stdout(Stdio::null()).spawn() {
-                Ok(child) => {
-                    *testing.borrow_mut() = Some(child);
-                    ui.set_testing(true);
-                    ui.set_note("Testing takes about 10 seconds, or over a minute if the result is slow.".into());
-                }
-                Err(e) => ui.set_note(format!("Could not start the test: {e}").into()),
+            if let Some(ui) = ui.upgrade() {
+                action(&ui, &mut jobs.borrow_mut());
             }
         }
-    });
-    ui.on_export({
-        let ui = ui.as_weak();
-        move || {
-            let Some(ui) = ui.upgrade() else { return };
-            let dir = std::env::home_dir().unwrap_or_default().join("Downloads");
-            match collector().args(["export", "--days", "30", "--dir"]).arg(&dir).stdout(Stdio::null()).spawn() {
-                Ok(child) => {
-                    *exporting.borrow_mut() = Some(child);
-                    ui.set_note("Exporting...".into());
-                }
-                Err(e) => ui.set_note(format!("Export failed: {e}").into()),
-            }
+    };
+    ui.on_run_test(on(|ui, jobs| match collector().arg("test").stdout(Stdio::null()).spawn() {
+        Ok(child) => {
+            jobs.test = Some(child);
+            ui.set_testing(true);
+            say(ui, Tone::Muted, "Testing takes about 10 seconds, or over a minute if the result is slow.");
         }
-    });
+        Err(e) => say(ui, Tone::Danger, format!("Could not start the test: {e}")),
+    }));
+    ui.on_export(on(|ui, jobs| {
+        if jobs.export.is_some() {
+            return;
+        }
+        let dir = std::env::home_dir().unwrap_or_default().join("Downloads");
+        match collector().args(["export", "--days", "30", "--dir"]).arg(dir).stdout(Stdio::null()).spawn() {
+            Ok(child) => jobs.export = Some(child),
+            Err(e) => say(ui, Tone::Danger, format!("Export failed: {e}")),
+        }
+    }));
+    ui.on_toggle_recorder(on(|ui, jobs| {
+        if jobs.recorder.is_some() {
+            return;
+        }
+        let action = if ui.get_recording() { "stop" } else { "start" };
+        match Command::new("systemctl").args(["--user", action, "nms.service"]).spawn() {
+            Ok(child) => {
+                jobs.recorder = Some(child);
+                ui.set_recorder_note(if action == "stop" { "Stopping" } else { "Starting" }.into());
+            }
+            Err(e) => say(ui, Tone::Danger, format!("Could not {action} the recorder: {e}")),
+        }
+    }));
+    ui.on_save(on(|ui, _| match read_form(&ui.get_form()).and_then(|cfg| cfg.save()) {
+        Ok(()) => {
+            show_settings(ui);
+            say(ui, Tone::Ok, "Settings saved. The recorder uses them from its next check.");
+        }
+        Err(e) => say(ui, Tone::Danger, format!("Not saved: {e}.")),
+    }));
+    ui.on_discard(on(|ui, _| show_settings(ui)));
+    ui.on_minimize(on(|ui, _| ui.window().set_minimized(true)));
+    ui.on_maximize(on(|ui, _| ui.window().set_maximized(!ui.window().is_maximized())));
+    ui.on_quit(on(|ui, _| {
+        let _ = ui.window().hide();
+    }));
 
+    show_settings(&ui);
+    refresh();
     let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_secs(5), refresh);
+    timer.start(TimerMode::Repeated, Duration::from_secs(5), refresh.clone());
+    // Jobs finish between refreshes, so look for them more often while any is running.
+    let quick = Timer::default();
+    quick.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+        let busy = {
+            let jobs = jobs.borrow();
+            jobs.test.is_some() || jobs.export.is_some() || jobs.recorder.is_some()
+        };
+        if busy {
+            refresh();
+        }
+    });
     ui.run()?;
     Ok(())
+}
+
+fn collect_jobs(ui: &Main, jobs: &mut Jobs) {
+    match finished(&mut jobs.test) {
+        Some(true) => say(ui, Tone::Ok, "Test finished."),
+        Some(false) => say(ui, Tone::Warning, "The test could not run. Another one may be in progress."),
+        None => {}
+    }
+    match finished(&mut jobs.export) {
+        Some(true) => say(ui, Tone::Ok, "Saved nms-tests.csv and nms-checks.csv to Downloads."),
+        Some(false) => say(ui, Tone::Danger, "Export failed."),
+        None => {}
+    }
+    if finished(&mut jobs.recorder) == Some(false) {
+        say(ui, Tone::Danger, "The recorder could not be started or stopped. Is nms.service installed?");
+    }
+    ui.set_testing(jobs.test.is_some());
+    if jobs.recorder.is_none() {
+        let active = Command::new("systemctl")
+            .args(["--user", "--quiet", "is-active", "nms.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+        ui.set_recording(active);
+        ui.set_recorder_note(if active { "Runs without this window" } else { "Starts again at the next login" }.into());
+    }
 }
 
 /// The `nms` program installed beside this one, or the one on PATH.
@@ -192,91 +161,327 @@ fn collector() -> Command {
     Command::new(beside.unwrap_or_else(|| "nms".into()))
 }
 
+fn show_settings(ui: &Main) {
+    let loaded = Config::load();
+    // Offer working values when the file is damaged, ready to be saved over it.
+    let damaged = loaded.is_err();
+    let cfg = loaded.unwrap_or_default();
+    ui.set_form(Settings {
+        provider: cfg.provider.into(),
+        plan: cfg.plan_mbps.to_string().into(),
+        verified: cfg.plan_verified,
+        slow: ((cfg.slow_fraction * 1000.0).round() / 10.0).to_string().into(),
+        interval: cfg.test_interval_mins.to_string().into(),
+        length: cfg.test_secs.to_string().into(),
+        cap: (cfg.daily_cap_mb as f64 / 1000.0).to_string().into(),
+    });
+    ui.set_changed_form(damaged);
+}
+
+fn read_form(form: &Settings) -> Result<Config> {
+    let number = |text: &str, name: &str| -> Result<f64> {
+        text.trim().parse().map_err(|_| format!("{name} must be a number").into())
+    };
+    let whole = |text: &str, name: &str| -> Result<u64> {
+        text.trim().parse().map_err(|_| format!("{name} must be a whole number").into())
+    };
+    let cap = number(&form.cap, "daily limit")?;
+    if !(0.0..=10_000.0).contains(&cap) {
+        return Err("daily limit must be between 0 and 10000 GB".into());
+    }
+    Ok(Config {
+        provider: form.provider.trim().into(),
+        plan_mbps: number(&form.plan, "plan speed")?,
+        plan_verified: form.verified,
+        slow_fraction: number(&form.slow, "the slow limit")? / 100.0,
+        test_interval_mins: whole(&form.interval, "the test interval")?,
+        test_secs: whole(&form.length, "test length")?,
+        daily_cap_mb: (cap * 1000.0).round() as u64,
+        ..Config::load().unwrap_or_default()
+    })
+}
+
 fn update(ui: &Main) -> Result<()> {
     let cfg = Config::load()?;
     let path = config::data_dir()?.join("nms.db");
     if !path.exists() {
-        ui.set_connection("not recording".into());
-        ui.set_summary("Nothing recorded yet. Start the collector with: systemctl --user start nms".into());
+        ui.set_summary("Nothing recorded yet. Turn on the recorder to begin.".into());
         return Ok(());
     }
     let db = Db::open_read_only(&path)?;
     let now = now();
-
-    let (label, tone) = match db.last_check()? {
-        // A test and its repeat can hold up checks for about 90 seconds.
-        Some(c) if now - c.ts <= cfg.check_interval_secs as i64 + 120 => {
-            let state = verdict::connection(&c);
-            (state.to_string(), if state == Connection::Online { 1 } else { 2 })
-        }
-        _ => ("not recording".into(), 3),
-    };
-    ui.set_connection(label.into());
-    ui.set_connection_tone(tone);
-    ui.set_usage(format!("{} MB", db.bytes_since(day_start(now), true)? / 1_000_000).into());
-
+    show_checks(ui, &cfg, &db.checks(now - 7 * DAY)?, now);
     let tests = db.tests(now - RANGES[2])?;
-    ui.set_speed(tests.last().map_or("none yet".into(), speed));
-    let summary = verdict::summarize(&verdict::episodes(&cfg, &tests));
-    ui.set_summary(format!("{}, last 30 days: {summary}", cfg.provider).into());
+    show_tests(ui, &cfg, &tests, now);
+
+    let automatic = db.bytes_since(day_start(now), false)?;
+    let gb = |bytes: u64| bytes as f64 / 1e9;
+    ui.set_data_today(format!("{:.2} GB", gb(db.bytes_since(day_start(now), true)?)).into());
+    let due = tests.last().map_or(now, |t| t.ts + cfg.test_interval_mins as i64 * 60);
+    ui.set_next_test(
+        if !ui.get_recording() {
+            "Recorder stopped".into()
+        } else if automatic >= cfg.daily_cap_mb * 1_000_000 {
+            "Daily limit reached".into()
+        } else if due <= now {
+            "Due now".into()
+        } else {
+            local(due).strftime("%H:%M").to_string().into()
+        },
+    );
+    Ok(())
+}
+
+fn reading(value: impl ToString, word: impl ToString, tone: Tone, fraction: f64) -> Reading {
+    Reading {
+        value: value.to_string().into(),
+        word: word.to_string().into(),
+        tone,
+        fraction: fraction as f32,
+    }
+}
+
+fn millis(v: Option<f64>) -> SharedString {
+    match v {
+        None => "No reply".into(),
+        Some(..1.0) => "Under 1 ms".into(),
+        Some(v) => format!("{v:.0} ms").into(),
+    }
+}
+
+fn duration(secs: i64) -> String {
+    match secs {
+        ..60 => "Under 1 min".into(),
+        60..HOUR => format!("{} min", secs / 60),
+        _ => format!("{} h {} min", secs / HOUR, secs % HOUR / 60),
+    }
+}
+
+fn show_checks(ui: &Main, cfg: &Config, checks: &[Check], now: i64) {
+    let max_gap = cfg.max_check_gap();
+    let day = &checks[checks.partition_point(|c| c.ts < now - DAY)..];
+    let online = day.iter().filter(|c| verdict::connection(c) == Connection::Online).count();
+    ui.set_online(if day.is_empty() {
+        reading("—", "No data", Tone::Muted, 0.0)
+    } else {
+        let share = online as f64 / day.len() as f64;
+        // Never round a day with faults up to 100.
+        let percent = if online == day.len() { "100".into() } else { format!("{:.1}", (share * 1000.0).floor() / 10.0) };
+        let (word, tone) = if online == day.len() { ("Clear", Tone::Ok) } else { ("Faults", Tone::Warning) };
+        reading(percent, word, tone, share)
+    });
+
+    let last = checks.last().filter(|c| now - c.ts <= max_gap);
+    ui.set_alert(if last.is_some() { "" } else { "Readings are out of date" }.into());
+    ui.set_last_check(checks.last().map_or("Never".into(), |c| {
+        let ago = now - c.ts;
+        if ago < 60 { format!("{ago} s ago").into() } else { format!("{} ago", duration(ago)).into() }
+    }));
+    let faults = verdict::faults(checks, max_gap);
+    let rows: Vec<FaultRow> = faults
+        .iter()
+        .rev()
+        .take(20)
+        .map(|f| FaultRow {
+            when: local(f.from).strftime("%b %d %H:%M").to_string().into(),
+            length: duration(f.to - f.from).into(),
+            kind: capital(&f.kind.to_string()),
+            tone: if f.kind == Connection::LocalFault { Tone::Warning } else { Tone::Danger },
+        })
+        .collect();
+    ui.set_faults(ModelRc::new(VecModel::from(rows)));
+
+    let Some(c) = last else {
+        ui.set_response(reading("—", "No data", Tone::Muted, 0.0));
+        for set in [Main::set_internet_a, Main::set_internet_b, Main::set_router, Main::set_dns, Main::set_link, Main::set_signal] {
+            set(ui, "—".into());
+        }
+        ui.set_signal_tone(Tone::Muted);
+        draw_response(ui, checks, now, max_gap);
+        return;
+    };
+    let state = verdict::connection(c);
+    let best = [c.inet_a_ms, c.inet_b_ms].into_iter().flatten().reduce(f64::min);
+    let tone = match state {
+        Connection::Online => Tone::Ok,
+        Connection::LocalFault => Tone::Warning,
+        _ => Tone::Danger,
+    };
+    ui.set_response(reading(
+        best.map_or("—".into(), |ms| format!("{ms:.0}")),
+        // Short enough for a half-width window; the Connection page has the full wording.
+        match state {
+            Connection::Online => "Online",
+            Connection::Outage => "Outage",
+            Connection::DnsFault => "DNS fault",
+            Connection::LocalFault => "No router",
+        },
+        tone,
+        best.unwrap_or(0.0) / 200.0,
+    ));
+    ui.set_internet_a(millis(c.inet_a_ms));
+    ui.set_internet_b(millis(c.inet_b_ms));
+    ui.set_router(millis(c.gateway_ms));
+    ui.set_dns(millis(c.dns_ms));
+    ui.set_link(match c.link.kind.as_str() { "wifi" => "Wi-Fi", "cable" => "Cable", _ => "Nothing" }.into());
+    let (signal, tone) = match c.link.signal_dbm {
+        None => ("—".into(), Tone::Muted),
+        Some(dbm) if dbm < verdict::WEAK_SIGNAL_DBM => (format!("{dbm} dBm, weak"), Tone::Warning),
+        Some(dbm) if dbm < -65 => (format!("{dbm} dBm, fair"), Tone::Plain),
+        Some(dbm) => (format!("{dbm} dBm, good"), Tone::Ok),
+    };
+    ui.set_signal(signal.into());
+    ui.set_signal_tone(tone);
+    draw_response(ui, checks, now, max_gap);
+}
+
+fn capital(text: &str) -> SharedString {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect()).into()
+}
+
+fn draw_response(ui: &Main, checks: &[Check], now: i64, max_gap: i64) {
+    let hour = &checks[checks.partition_point(|c| c.ts < now - HOUR)..];
+    let internet: Vec<_> =
+        hour.iter().map(|c| (c.ts, [c.inet_a_ms, c.inet_b_ms].into_iter().flatten().reduce(f64::min))).collect();
+    let router: Vec<_> = hour.iter().map(|c| (c.ts, c.gateway_ms)).collect();
+    let top = internet.iter().chain(&router).filter_map(|p| p.1).fold(50.0, f64::max).min(300.0);
+    let plot = Plot {
+        start: now - HOUR,
+        span: HOUR,
+        top,
+        width: ui.get_response_width().into(),
+        height: ui.get_response_height().into(),
+        max_gap,
+    };
+    let (line, area) = plot.draw(&internet);
+    ui.set_response_empty(if hour.is_empty() { "No checks in the last hour" } else { "No replies in the last hour" }.into());
+    ui.set_response_line(line);
+    ui.set_response_area(area);
+    ui.set_router_line(plot.draw(&router).0);
+    ui.set_response_scale(format!("0 to {top:.0} ms").into());
+}
+
+fn show_tests(ui: &Main, cfg: &Config, tests: &[Test], now: i64) {
+    let judged = verdict::judge(cfg, tests);
+    let tone = |v: &Verdict| match v {
+        Verdict::Normal => Tone::Ok,
+        Verdict::Slow => Tone::Danger,
+        Verdict::Inconclusive(_) => Tone::Warning,
+    };
+    let limit = tests.last().and_then(|t| verdict::expected_mbps(cfg, t)).map(|e| e * cfg.slow_fraction);
+    ui.set_speed(match tests.last().zip(judged.last()) {
+        None => reading("—", "No tests yet", Tone::Muted, 0.0),
+        Some((t, _)) if t.error.is_some() => reading("—", "Test failed", Tone::Warning, 0.0),
+        Some((t, v)) => {
+            let word = match v {
+                Verdict::Normal => "Normal",
+                Verdict::Slow => "Slow",
+                Verdict::Inconclusive(_) => "Inconclusive",
+            };
+            let expected = verdict::expected_mbps(cfg, t).unwrap_or(cfg.plan_mbps);
+            reading(format!("{:.1}", t.mbps()), word, tone(v), t.mbps() / expected)
+        }
+    });
+
+    let summary = verdict::summarize(&verdict::episodes(cfg, tests));
+    ui.set_summary_tone(match summary {
+        Summary::NotEnoughData { .. } => Tone::Muted,
+        Summary::Normal => Tone::Ok,
+        Summary::OccasionallySlow => Tone::Warning,
+        Summary::MostlySlow | Summary::SuspectedThrottling { .. } => Tone::Danger,
+    });
+    ui.set_summary(format!("{}: {summary}.", cfg.provider).into());
 
     let span = RANGES[ui.get_range().clamp(0, 2) as usize];
-    let start = now - span;
-    let judged = verdict::judge(&cfg, &tests);
-    let first = tests.partition_point(|t| t.ts < start);
+    let first = tests.partition_point(|t| t.ts < now - span);
     let shown = &tests[first..];
-    let limit = shown
-        .last()
-        .and_then(|t| verdict::expected_mbps(&cfg, t))
-        .map(|expected| expected * cfg.slow_fraction);
-    let measured: Vec<&Test> = shown.iter().filter(|t| t.error.is_none()).collect();
-    let top = measured.iter().map(|t| t.mbps()).chain(limit).fold(10.0, f64::max) * 1.1;
-    ui.set_line(chart(&measured, start, span, top, ui.get_plot_width().into(), ui.get_plot_height().into()).into());
-    ui.set_limit(limit.map_or(0.0, |l| (1.0 - l / top) as f32));
-    ui.set_chart_top(match limit {
-        Some(l) => format!("Top {top:.0} Mbps. Red line: slow below {l:.0} Mbps on the current link.").into(),
-        None => format!("Top {top:.0} Mbps").into(),
+    let points: Vec<_> = shown.iter().map(|t| (t.ts, t.error.is_none().then(|| t.mbps()))).collect();
+    let top = points.iter().filter_map(|p| p.1).chain(limit).fold(10.0, f64::max) * 1.1;
+    let plot = Plot {
+        start: now - span,
+        span,
+        top,
+        width: ui.get_graph_width().into(),
+        height: ui.get_graph_height().into(),
+        // Earlier tests may have been recorded at a longer interval than the current one.
+        max_gap: 3 * HOUR.max(cfg.test_interval_mins as i64 * 60),
+    };
+    let (line, area) = plot.draw(&points);
+    ui.set_speed_empty(if shown.is_empty() { "No speed tests in this period" } else { "Every test in this period failed" }.into());
+    ui.set_speed_line(line);
+    ui.set_speed_area(area);
+    ui.set_speed_limit(limit.map_or(0.0, |l| (1.0 - l / top) as f32));
+    ui.set_speed_scale(match limit {
+        _ if points.iter().all(|p| p.1.is_none()) => "".into(),
+        Some(l) => format!("0 to {top:.0} Mbps, slow below {l:.0} on this link").into(),
+        None => format!("0 to {top:.0} Mbps").into(),
     });
 
     let rows: Vec<TestRow> = shown
         .iter()
         .zip(&judged[first..])
         .rev()
-        .take(200)
-        .map(|(t, v)| {
-            TestRow {
-                time: local(t.ts).strftime("%b %d %H:%M").to_string().into(),
-                speed: speed(t),
-                server: t.endpoint.as_str().into(),
-                link: t.link.kind.as_str().into(),
-                tone: match v {
-                    Verdict::Normal => 1,
-                    Verdict::Slow => 2,
-                    Verdict::Inconclusive(_) => 3,
-                },
-                verdict: v.to_string().into(),
-            }
+        .map(|(t, v)| TestRow {
+            time: local(t.ts).strftime("%b %d %H:%M").to_string().into(),
+            speed: if t.error.is_some() { "Failed".into() } else { format!("{:.1} Mbps", t.mbps()).into() },
+            server: capital(&t.endpoint),
+            link: match t.link.kind.as_str() { "wifi" => "Wi-Fi", "cable" => "Cable", _ => "—" }.into(),
+            verdict: capital(&v.to_string()),
+            tone: tone(v),
         })
         .collect();
     ui.set_tests(ModelRc::new(VecModel::from(rows)));
-    Ok(())
+
+    ui.set_link_rate(tests.last().and_then(|t| t.link.mbps).map_or("—".into(), |m| format!("{m:.0} Mbps").into()));
+    ui.set_upstream(tests.iter().rev().find_map(|t| t.upstream.as_deref()).unwrap_or("Not known yet").into());
+    let broken = tests.iter().filter(|t| t.cuts > 0).count();
+    ui.set_broken(format!("{broken} of {}", tests.len()).into());
+    ui.set_broken_tone(if broken > 0 { Tone::Warning } else { Tone::Plain });
 }
 
-fn speed(t: &Test) -> SharedString {
-    if t.error.is_some() { "failed".into() } else { format!("{:.1} Mbps", t.mbps()).into() }
+struct Plot {
+    start: i64,
+    span: i64,
+    top: f64,
+    width: f64,
+    height: f64,
+    /// Points further apart than this are not joined.
+    max_gap: i64,
 }
 
-/// SVG path in a box of the given size, with a tick per test so that single tests stay visible.
-/// The line breaks where tests are more than three hours apart.
-fn chart(tests: &[&Test], start: i64, span: i64, top: f64, width: f64, height: f64) -> String {
-    let mut path = String::new();
-    let mut last: Option<i64> = None;
-    for t in tests {
-        let x = (t.ts - start) as f64 * width / span as f64;
-        let y = height - t.mbps() * height / top;
-        let step = if last.is_some_and(|l| t.ts - l <= 3 * 3600) { 'L' } else { 'M' };
-        path += &format!("{step} {x:.1} {y:.1} L {x:.1} {:.1} L {x:.1} {y:.1} ", y + 4.0);
-        last = Some(t.ts);
+impl Plot {
+    /// SVG paths for the line and for the area under it. A missing value breaks both, and
+    /// values above `top` are drawn at the top.
+    fn draw(&self, points: &[(i64, Option<f64>)]) -> (SharedString, SharedString) {
+        let (mut line, mut area) = (String::new(), String::new());
+        let mut run: Vec<(f64, f64)> = Vec::new();
+        let mut last = i64::MIN;
+        let mut finish = |run: &mut Vec<(f64, f64)>| {
+            let Some(&first) = run.first() else { return };
+            // A lone point still needs to be visible.
+            if run.len() == 1 {
+                run.insert(0, (first.0 - 3.0, first.1));
+            }
+            let joined: Vec<String> = run.iter().map(|(x, y)| format!("{x:.1} {y:.1}")).collect();
+            let joined = joined.join(" L ");
+            let (left, right) = (run[0].0, run[run.len() - 1].0);
+            line += &format!("M {joined} ");
+            area += &format!("M {left:.1} {h:.1} L {joined} L {right:.1} {h:.1} Z ", h = self.height);
+            run.clear();
+        };
+        for &(ts, value) in points {
+            if value.is_none() || ts.saturating_sub(last) > self.max_gap {
+                finish(&mut run);
+            }
+            if let Some(value) = value {
+                let x = (ts - self.start) as f64 * self.width / self.span as f64;
+                let y = self.height - 1.0 - (value / self.top).min(1.0) * (self.height - 2.0);
+                run.push((x, y));
+                last = ts;
+            }
+        }
+        finish(&mut run);
+        (line.into(), area.into())
     }
-    path
 }

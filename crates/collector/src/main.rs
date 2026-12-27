@@ -55,7 +55,7 @@ fn run(cli: Cli) -> Result<()> {
     let cfg = Config::load()?;
     let db = Db::open(&config::data_dir()?.join("nms.db"))?;
     match cli.command {
-        Command::Run => collect(&db, &cfg),
+        Command::Run => collect(&db, cfg),
         Command::Test => {
             if !speed_test(&db, &cfg, "manual")? {
                 return Err("another speed test is already running".into());
@@ -78,13 +78,20 @@ fn lock(name: &str) -> Result<Option<File>> {
     }
 }
 
-fn collect(db: &Db, cfg: &Config) -> Result<()> {
+fn collect(db: &Db, mut cfg: Config) -> Result<()> {
     let _running = lock("collector.lock")?.ok_or("the collector is already running")?;
-    let interval = Duration::from_secs(cfg.check_interval_secs);
     db.add_event(now(), "start", env!("CARGO_PKG_VERSION"))?;
     println!("Recording for {} ({} Mbps plan)", cfg.provider, cfg.plan_mbps);
     let mut previous = None;
     loop {
+        match Config::load() {
+            Ok(new) if new != cfg => {
+                println!("Settings changed");
+                cfg = new;
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("Keeping the previous settings: {e}"),
+        }
         let check = probe::check();
         db.add_check(&check)?;
         let connection = verdict::connection(&check);
@@ -92,11 +99,11 @@ fn collect(db: &Db, cfg: &Config) -> Result<()> {
             println!("Connection: {connection}");
             previous = Some(connection);
         }
-        if connection == Connection::Online && test_due(db, cfg)? {
-            speed_test(db, cfg, "auto")?;
+        if connection == Connection::Online && test_due(db, &cfg)? {
+            speed_test(db, &cfg, "auto")?;
         }
 
-        if !rest(db, interval)? {
+        if !rest(db, Duration::from_secs(cfg.check_interval_secs))? {
             previous = None;
         }
     }

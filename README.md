@@ -13,6 +13,8 @@ A real-time, 24/7 zero-data-loss internet traffic monitoring, bandwidth auditing
 cargo build --release
 install -Dm755 -t ~/.local/bin target/release/nms target/release/nms-window
 install -Dm644 packaging/nms.service ~/.config/systemd/user/nms.service
+install -Dm644 packaging/nms-window.desktop ~/.local/share/applications/nms-window.desktop
+install -Dm644 packaging/nms-window.svg ~/.local/share/icons/hicolor/scalable/apps/nms-window.svg
 systemctl --user enable --now nms
 ```
 
@@ -22,9 +24,9 @@ systemctl --user enable --now nms
 | `nms test` | Run a speed test now |
 | `nms report --days 30` | Summary by hour and by upstream network |
 | `nms export --dir ~/Downloads` | Save CSV files |
-| `nms-window` | Open the window |
+| `nms-window` | Open the window (also "Network Monitor" in the app menu; Ctrl+1 to Ctrl+4 switch tabs) |
 
-Settings are in `~/.config/nms/config.toml`; run `systemctl --user restart nms` after changing them. Data is in `~/.local/share/nms/nms.db`.
+Settings are in `~/.config/nms/config.toml` and can be changed in the window; the recorder uses changes from its next check. Data is in `~/.local/share/nms/nms.db`.
 
 Wi-Fi tests are judged against half of the negotiated Wi-Fi rate or the plan speed, whichever is lower. Results can show repeated slowdowns, but cannot tell deliberate throttling from congestion.
 

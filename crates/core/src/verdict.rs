@@ -1,5 +1,6 @@
 //! Verdicts derived from raw measurements. Nothing here is stored.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -8,7 +9,7 @@ use crate::db::{Check, Test};
 use crate::local;
 
 /// Below this signal the Wi-Fi link itself is suspect.
-const WEAK_SIGNAL_DBM: i64 = -75;
+pub const WEAK_SIGNAL_DBM: i64 = -75;
 /// Share of the negotiated Wi-Fi rate that real downloads can be expected to reach.
 const WIFI_EFFICIENCY: f64 = 0.5;
 const MIN_TESTS: usize = 24;
@@ -43,6 +44,39 @@ pub fn connection(c: &Check) -> Connection {
         (false, _, true) => Connection::Outage,
         (false, _, false) => Connection::LocalFault,
     }
+}
+
+/// A stretch of consecutive failed checks of the same kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub kind: Connection,
+    pub from: i64,
+    /// The next check that differed, or the last failed one if recording stopped there.
+    pub to: i64,
+}
+
+/// Faults in `checks`, oldest first. `max_gap` seconds without a check ends a fault, so time
+/// that was not recorded is never counted as an outage.
+pub fn faults(checks: &[Check], max_gap: i64) -> Vec<Fault> {
+    let mut faults = Vec::new();
+    let mut open: Option<Fault> = None;
+    for c in checks {
+        let kind = connection(c);
+        if let Some(fault) = &mut open {
+            let continuous = c.ts - fault.to <= max_gap;
+            if continuous {
+                fault.to = c.ts;
+            }
+            if !continuous || kind != fault.kind {
+                faults.extend(open.take());
+            }
+        }
+        if open.is_none() && kind != Connection::Online {
+            open = Some(Fault { kind, from: c.ts, to: c.ts });
+        }
+    }
+    faults.extend(open);
+    faults
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,7 +228,8 @@ pub fn summarize(episodes: &[Episode]) -> Summary {
             (slow_days >= MIN_DAYS && window_slow * 2 >= window.len() && rest_slow * 4 < rest.len())
                 .then(|| (2 * window_slow as i64 - window.len() as i64, from, length, slow_days))
         })
-        .max_by_key(|p| p.0);
+        // Hours without tests score nothing, so prefer the shortest window that fits.
+        .max_by_key(|p| (p.0, Reverse(p.2)));
     match pattern {
         Some((_, from, length, days)) => {
             Summary::SuspectedThrottling { from_hour: from, to_hour: (from + length) % 24, days }
@@ -261,6 +296,33 @@ mod tests {
         assert_eq!(connection(&Check { inet_b_ms: ok, dns_ms: ok, ..Check::default() }), Connection::Online);
     }
 
+    #[test]
+    fn faults_end_at_recovery_or_when_recording_stops() {
+        let ok = Some(5.0);
+        let online = |ts| Check { ts, gateway_ms: ok, inet_a_ms: ok, dns_ms: ok, ..Check::default() };
+        let outage = |ts| Check { ts, gateway_ms: ok, ..Check::default() };
+        let asleep_until = 10_000;
+        let checks = [
+            online(0),
+            outage(30),
+            outage(60),
+            online(90),
+            outage(120),
+            outage(asleep_until),
+            Check { ts: asleep_until + 30, ..Check::default() },
+        ];
+        let fault = |kind, from, to| Fault { kind, from, to };
+        assert_eq!(
+            faults(&checks, 150),
+            [
+                fault(Connection::Outage, 30, 90),
+                fault(Connection::Outage, 120, 120),
+                fault(Connection::Outage, asleep_until, asleep_until + 30),
+                fault(Connection::LocalFault, asleep_until + 30, asleep_until + 30),
+            ]
+        );
+    }
+
     /// Hourly episodes for `days` days, slow where `slow(day, hour)` says so.
     fn history(days: i64, slow: impl Fn(i64, i8) -> bool) -> Vec<Episode> {
         let start = crate::day_start(1_790_000_000);
@@ -286,6 +348,10 @@ mod tests {
         };
         assert_eq!(suspected(|_, hour| (14..23).contains(&hour)), Some((14, 23)));
         assert_eq!(suspected(|_, hour| hour == 20), Some((20, 21)));
+        // Hours when the laptop was off are not part of the pattern.
+        let mut evenings = history(5, |_, hour| hour >= 20);
+        evenings.retain(|e| local(e.ts).hour() >= 8);
+        assert!(matches!(summarize(&evenings), Summary::SuspectedThrottling { from_hour: 20, to_hour: 0, .. }));
         // Two nights across midnight touch three dates but are still two nights.
         assert_eq!(suspected(|day, hour| (day < 2 && hour >= 22) || ((1..3).contains(&day) && hour < 2)), None);
         assert_eq!(summarize(&history(4, |day, _| day == 1)), Summary::OccasionallySlow);
