@@ -11,6 +11,9 @@ pub struct Link {
     pub signal_dbm: Option<i64>,
     /// Negotiated receive rate; real throughput is lower.
     pub mbps: Option<f64>,
+    /// Wi-Fi network name and channel frequency.
+    pub ssid: Option<String>,
+    pub freq_mhz: Option<i64>,
     pub interface: String,
     pub gateway: Option<Ipv4Addr>,
 }
@@ -25,14 +28,31 @@ impl Link {
         if fs::exists(format!("{sys}/wireless")).unwrap_or(false) {
             let out = Command::new("iw").args(["dev", &interface, "link"]).output();
             let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-            let (signal_dbm, mbps) = parse_iw(&text);
-            return Self { kind: "wifi".into(), signal_dbm, mbps, interface, gateway: Some(gateway) };
+            return Self { interface, gateway: Some(gateway), ..parse_iw(&text) };
         }
         let mbps = fs::read_to_string(format!("{sys}/speed"))
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|v| *v > 0.0);
-        Self { kind: "cable".into(), signal_dbm: None, mbps, interface, gateway: Some(gateway) }
+        Self { kind: "cable".into(), mbps, interface, gateway: Some(gateway), ..Self::default() }
+    }
+
+    /// `2.4 GHz`, `5 GHz`, `6 GHz`, `Wi-Fi` when the band is unknown, `Cable` or `None`.
+    pub fn label(&self) -> &'static str {
+        match (self.kind.as_str(), self.freq_mhz) {
+            ("wifi", Some(..3000)) => "2.4 GHz",
+            ("wifi", Some(..5925)) => "5 GHz",
+            ("wifi", Some(_)) => "6 GHz",
+            ("wifi", None) => "Wi-Fi",
+            ("cable", _) => "Cable",
+            _ => "None",
+        }
+    }
+
+    /// Whether both describe the same connection. An unknown network name matches any.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.interface == other.interface
+            && self.ssid.as_ref().zip(other.ssid.as_ref()).is_none_or(|(a, b)| a == b)
     }
 
     pub fn rx_bytes(&self) -> u64 {
@@ -61,16 +81,17 @@ fn default_route(table: &str) -> Option<(String, Ipv4Addr)> {
         .map(|(_, interface, gateway)| (interface, gateway))
 }
 
-fn parse_iw(text: &str) -> (Option<i64>, Option<f64>) {
-    let field = |key: &str| {
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix(key))
-            .and_then(|v| v.split_whitespace().next())
-    };
-    (
-        field("signal:").and_then(|v| v.parse().ok()),
-        field("rx bitrate:").and_then(|v| v.parse().ok()),
-    )
+fn parse_iw(text: &str) -> Link {
+    let line = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(key)).map(str::trim);
+    let number = |key: &str| line(key)?.split_whitespace().next()?.parse::<f64>().ok();
+    Link {
+        kind: "wifi".into(),
+        signal_dbm: number("signal:").map(|v| v as i64),
+        mbps: number("rx bitrate:"),
+        ssid: line("SSID:").filter(|s| !s.is_empty()).map(str::to_owned),
+        freq_mhz: number("freq:").map(|v| v as i64),
+        ..Link::default()
+    }
 }
 
 #[cfg(test)]
@@ -89,9 +110,20 @@ mod tests {
     }
 
     #[test]
-    fn reads_signal_and_rate() {
-        let text = "Connected to 00:00\n\tsignal: -62 dBm\n\trx bitrate: 206.4 MBit/s 40MHz HE-MCS 4\n";
-        assert_eq!(parse_iw(text), (Some(-62), Some(206.4)));
-        assert_eq!(parse_iw("Not connected.\n"), (None, None));
+    fn reads_the_wifi_link() {
+        let text = "Connected to 00:00 (on wlan0)\n\tSSID: My home 5G\n\tfreq: 5180.0\n\
+            \tsignal: -62 dBm\n\trx bitrate: 206.4 MBit/s 40MHz HE-MCS 4\n";
+        let link = parse_iw(text);
+        assert_eq!((link.signal_dbm, link.mbps), (Some(-62), Some(206.4)));
+        assert_eq!((link.ssid.as_deref(), link.label()), (Some("My home 5G"), "5 GHz"));
+        let unknown = parse_iw("Not connected.\n");
+        assert_eq!((unknown.signal_dbm, unknown.mbps, unknown.label()), (None, None, "Wi-Fi"));
+    }
+
+    #[test]
+    fn switching_networks_is_noticed() {
+        let on = |ssid: Option<&str>| Link { ssid: ssid.map(Into::into), ..Link::default() };
+        assert!(!on(Some("home")).same_as(&on(Some("home_EXT"))));
+        assert!(on(Some("home")).same_as(&on(None)));
     }
 }

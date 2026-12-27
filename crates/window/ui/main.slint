@@ -63,6 +63,7 @@ export component Main inherits Window {
     in property <string> internet-b;
     in property <string> dns;
     in property <string> link;
+    in property <string> network;
     in property <string> signal;
     in property <Tone> signal-tone;
     in property <string> link-rate;
@@ -244,7 +245,7 @@ export component Main inherits Window {
                         for title[index] in ["Time", "Speed", "Server", "Link", "Result"]: Cell {
                             text: title;
                             color: Theme.muted;
-                            column: [110px, 90px, 90px, 50px, 200px][index];
+                            column: [110px, 90px, 90px, 60px, 200px][index];
                         }
                         Rectangle { horizontal-stretch: 1; }
                     }
@@ -258,7 +259,7 @@ export component Main inherits Window {
                                 Cell { column: 110px; text: test.time; }
                                 Cell { column: 90px; text: test.speed; }
                                 Cell { column: 90px; text: test.server; color: Theme.dim; }
-                                Cell { column: 50px; text: test.link; color: Theme.dim; }
+                                Cell { column: 60px; text: test.link; color: Theme.dim; }
                                 Label { text: test.verdict; color: Theme.tone(test.tone); overflow: elide; horizontal-stretch: 1; }
                             }
                         }
@@ -299,7 +300,7 @@ export component Main inherits Window {
                         width: details.right-width;
                         height: self.preferred-height;
                         Heading { text: "Link"; }
-                        Row { first: true; title: "Connected by"; value: root.link; }
+                        Row { first: true; title: "Connected by"; note: root.network; value: root.link; }
                         Row { title: "Wi-Fi signal"; value: root.signal; tone: root.signal-tone; }
                         Row { title: "Link rate"; note: "At the last test"; value: root.link-rate; }
                         Row { title: "Network used"; note: root.upstream; }

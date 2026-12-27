@@ -16,7 +16,7 @@ fn stamp(ts: i64) -> String {
 
 pub fn test_line(t: &Test, v: &Verdict) -> String {
     let speed = if t.error.is_some() { "failed".into() } else { format!("{:.1} Mbps", t.mbps()) };
-    format!("{}  {speed:>11}  {:<10}  {:<5}  {v}", stamp(t.ts), t.endpoint, t.link.kind)
+    format!("{}  {speed:>11}  {:<10}  {:<7}  {v}", stamp(t.ts), t.endpoint, t.link.label())
 }
 
 pub fn status(db: &Db, cfg: &Config) -> Result<()> {
@@ -27,7 +27,7 @@ pub fn status(db: &Db, cfg: &Config) -> Result<()> {
             "Connection:  {} ({} s ago, {})",
             verdict::connection(&c),
             now() - c.ts,
-            c.link.kind
+            c.link.ssid.as_deref().map_or(c.link.label().into(), |s| format!("{s}, {}", c.link.label()))
         ),
         None => println!("Connection:  nothing recorded yet"),
     }
@@ -80,6 +80,10 @@ pub fn report(db: &Db, cfg: &Config, days: u32) -> Result<()> {
     let measured = || tests.iter().filter(|t| t.error.is_none());
     averages("By hour", measured().map(|t| (format!("{:02}:00", local(t.ts).hour()), t.mbps())));
     averages(
+        "By connection",
+        measured().map(|t| (t.link.ssid.as_ref().map_or(t.link.label().into(), |s| format!("{s} ({})", t.link.label())), t.mbps())),
+    );
+    averages(
         "By upstream network (Cloudflare tests)",
         measured().filter_map(|t| Some((t.upstream.clone()?, t.mbps()))),
     );
@@ -112,7 +116,7 @@ pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
     let mut out = csv::Writer::from_path(&path)?;
     out.write_record([
         "id", "time", "origin", "repeats_test", "server", "mbps", "total_bytes", "window_bytes", "window_ms",
-        "other_bytes", "broken_connections", "error", "link", "signal_dbm", "link_mbps", "upstream", "plan_mbps", "verdict",
+        "other_bytes", "broken_connections", "error", "link", "wifi_name", "wifi_mhz", "signal_dbm", "link_mbps", "upstream", "plan_mbps", "verdict",
     ])?;
     let tests = db.tests(since(days))?;
     for (t, v) in tests.iter().zip(verdict::judge(cfg, &tests)) {
@@ -130,6 +134,8 @@ pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
             t.cuts.to_string(),
             cell(t.error.as_ref()),
             t.link.kind.clone(),
+            cell(t.link.ssid.as_ref()),
+            cell(t.link.freq_mhz),
             cell(t.link.signal_dbm),
             cell(t.link.mbps),
             cell(t.upstream.as_ref()),
@@ -143,7 +149,7 @@ pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
     let path = dir.join("picket-checks.csv");
     let mut out = csv::Writer::from_path(&path)?;
     out.write_record([
-        "time", "state", "router_ms", "internet_a_ms", "internet_b_ms", "dns_ms", "link", "signal_dbm", "link_mbps",
+        "time", "state", "router_ms", "internet_a_ms", "internet_b_ms", "dns_ms", "link", "wifi_name", "wifi_mhz", "signal_dbm", "link_mbps",
     ])?;
     for c in db.checks(since(days))? {
         out.write_record([
@@ -154,6 +160,8 @@ pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
             cell(c.inet_b_ms),
             cell(c.dns_ms),
             c.link.kind.clone(),
+            cell(c.link.ssid.as_ref()),
+            cell(c.link.freq_mhz),
             cell(c.link.signal_dbm),
             cell(c.link.mbps),
         ])?;

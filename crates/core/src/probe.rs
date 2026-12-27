@@ -179,7 +179,7 @@ pub fn speed_test(endpoint: &Endpoint, secs: u64, origin: &str, confirms: Option
     let received = link.rx_bytes().saturating_sub(before);
     // Wi-Fi lowers its rate when idle, so read it again straight after the download.
     let after = Link::current();
-    let moved = after.interface != link.interface;
+    let moved = !after.same_as(&link);
     if !moved {
         link.mbps = link.mbps.into_iter().chain(after.mbps).reduce(f64::max);
     }

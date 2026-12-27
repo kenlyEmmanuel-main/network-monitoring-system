@@ -22,7 +22,7 @@ systemctl --user enable --now picket
 |---|---|
 | `picket status` | Current connection and latest tests |
 | `picket test` | Run a speed test now |
-| `picket report --days 30` | Summary by hour and by upstream network |
+| `picket report --days 30` | Summary by hour, by Wi-Fi network or cable, and by upstream network |
 | `picket export --dir ~/Downloads` | Save CSV files |
 | `picket-window` | Open the window (also "Picket" in the app menu; Ctrl+1 to Ctrl+4 switch tabs) |
 

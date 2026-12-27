@@ -55,7 +55,17 @@ CREATE TRIGGER IF NOT EXISTS events_no_update BEFORE UPDATE ON events
     BEGIN SELECT RAISE(ABORT, 'measurements are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
     BEGIN SELECT RAISE(ABORT, 'measurements are append-only'); END;
-PRAGMA user_version = 1;
+";
+
+/// Added after version 1. Older rows keep NULL, meaning not recorded.
+const ADD_NETWORK: &str = "
+BEGIN;
+ALTER TABLE checks ADD COLUMN ssid TEXT;
+ALTER TABLE checks ADD COLUMN freq_mhz INTEGER;
+ALTER TABLE tests ADD COLUMN ssid TEXT;
+ALTER TABLE tests ADD COLUMN freq_mhz INTEGER;
+PRAGMA user_version = 2;
+COMMIT;
 ";
 
 #[derive(Debug, Clone, Default)]
@@ -111,6 +121,10 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < 2 {
+            conn.execute_batch(ADD_NETWORK)?;
+        }
         Ok(Self(conn))
     }
 
@@ -122,11 +136,12 @@ impl Db {
 
     pub fn add_check(&self, c: &Check) -> Result<()> {
         self.0.execute(
-            "INSERT INTO checks (ts, gateway_ms, inet_a_ms, inet_b_ms, dns_ms, link, signal_dbm, link_mbps)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO checks (ts, gateway_ms, inet_a_ms, inet_b_ms, dns_ms, link, signal_dbm, link_mbps,
+                                 ssid, freq_mhz)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 c.ts, c.gateway_ms, c.inet_a_ms, c.inet_b_ms, c.dns_ms,
-                c.link.kind, c.link.signal_dbm, c.link.mbps
+                c.link.kind, c.link.signal_dbm, c.link.mbps, c.link.ssid, c.link.freq_mhz
             ],
         )?;
         Ok(())
@@ -135,12 +150,12 @@ impl Db {
     pub fn add_test(&self, t: &Test) -> Result<i64> {
         self.0.execute(
             "INSERT INTO tests (ts, origin, confirms, endpoint, total_bytes, window_bytes, window_ms,
-                                other_bytes, cuts, error, link, signal_dbm, link_mbps, upstream)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                other_bytes, cuts, error, link, signal_dbm, link_mbps, ssid, freq_mhz, upstream)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 t.ts, t.origin, t.confirms, t.endpoint, t.total_bytes as i64, t.window_bytes as i64,
                 t.window_ms as i64, t.other_bytes as i64, t.cuts, t.error, t.link.kind, t.link.signal_dbm,
-                t.link.mbps, t.upstream
+                t.link.mbps, t.link.ssid, t.link.freq_mhz, t.upstream
             ],
         )?;
         Ok(self.0.last_insert_rowid())
@@ -184,7 +199,7 @@ impl Db {
 
     fn query_checks(&self, tail: &str, since: i64) -> Result<Vec<Check>> {
         let sql = format!(
-            "SELECT ts, gateway_ms, inet_a_ms, inet_b_ms, dns_ms, link, signal_dbm, link_mbps
+            "SELECT ts, gateway_ms, inet_a_ms, inet_b_ms, dns_ms, link, signal_dbm, link_mbps, ssid, freq_mhz
              FROM checks {tail}"
         );
         let mut stmt = self.0.prepare(&sql)?;
@@ -204,7 +219,7 @@ impl Db {
     fn query_tests(&self, tail: &str, since: i64) -> Result<Vec<Test>> {
         let sql = format!(
             "SELECT id, ts, origin, confirms, endpoint, total_bytes, window_bytes, window_ms,
-                    other_bytes, cuts, error, link, signal_dbm, link_mbps, upstream
+                    other_bytes, cuts, error, link, signal_dbm, link_mbps, ssid, freq_mhz, upstream
              FROM tests {tail}"
         );
         let mut stmt = self.0.prepare(&sql)?;
@@ -222,7 +237,7 @@ impl Db {
                 cuts: r.get(9)?,
                 error: r.get(10)?,
                 link: read_link(r, 11)?,
-                upstream: r.get(14)?,
+                upstream: r.get(16)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -234,6 +249,8 @@ fn read_link(r: &Row, at: usize) -> rusqlite::Result<Link> {
         kind: r.get(at)?,
         signal_dbm: r.get(at + 1)?,
         mbps: r.get(at + 2)?,
+        ssid: r.get(at + 3)?,
+        freq_mhz: r.get(at + 4)?,
         ..Link::default()
     })
 }
@@ -241,6 +258,25 @@ fn read_link(r: &Row, at: usize) -> rusqlite::Result<Link> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_databases_are_upgraded_and_kept() {
+        let path = std::env::temp_dir().join(format!("picket-upgrade-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.execute_batch("PRAGMA user_version = 1; INSERT INTO checks (ts, link, signal_dbm) VALUES (5, 'wifi', -60);").unwrap();
+        drop(old);
+        for _ in 0..2 {
+            let db = Db::open(&path).unwrap();
+            let link = Link { ssid: Some("home".into()), freq_mhz: Some(5180), ..Link::default() };
+            db.add_check(&Check { ts: 6, link, ..Check::default() }).unwrap();
+        }
+        let checks = Db::open_read_only(&path).unwrap().checks(0).unwrap();
+        assert_eq!((checks.len(), checks[0].link.signal_dbm, &checks[0].link.ssid), (3, Some(-60), &None));
+        assert_eq!((checks[2].link.ssid.as_deref(), checks[2].link.freq_mhz), (Some("home"), Some(5180)));
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn measurements_cannot_be_rewritten() {

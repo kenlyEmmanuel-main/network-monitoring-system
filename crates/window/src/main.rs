@@ -296,6 +296,7 @@ fn show_checks(ui: &Main, cfg: &Config, checks: &[Check], now: i64) {
         for set in [Main::set_internet_a, Main::set_internet_b, Main::set_router, Main::set_dns, Main::set_link, Main::set_signal] {
             set(ui, "—".into());
         }
+        ui.set_network("".into());
         ui.set_signal_tone(Tone::Muted);
         draw_response(ui, checks, now, max_gap);
         return;
@@ -323,7 +324,8 @@ fn show_checks(ui: &Main, cfg: &Config, checks: &[Check], now: i64) {
     ui.set_internet_b(millis(c.inet_b_ms));
     ui.set_router(millis(c.gateway_ms));
     ui.set_dns(millis(c.dns_ms));
-    ui.set_link(match c.link.kind.as_str() { "wifi" => "Wi-Fi", "cable" => "Cable", _ => "Nothing" }.into());
+    ui.set_link(c.link.label().into());
+    ui.set_network(c.link.ssid.as_deref().unwrap_or_default().into());
     let (signal, tone) = match c.link.signal_dbm {
         None => ("—".into(), Tone::Muted),
         Some(dbm) if dbm < verdict::WEAK_SIGNAL_DBM => (format!("{dbm} dBm, weak"), Tone::Warning),
@@ -426,7 +428,7 @@ fn show_tests(ui: &Main, cfg: &Config, tests: &[Test], now: i64) {
             time: local(t.ts).strftime("%b %d %H:%M").to_string().into(),
             speed: if t.error.is_some() { "Failed".into() } else { format!("{:.1} Mbps", t.mbps()).into() },
             server: capital(&t.endpoint),
-            link: match t.link.kind.as_str() { "wifi" => "Wi-Fi", "cable" => "Cable", _ => "—" }.into(),
+            link: t.link.label().into(),
             verdict: capital(&v.to_string()),
             tone: tone(v),
         })
