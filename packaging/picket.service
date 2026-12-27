@@ -1,8 +1,8 @@
 [Unit]
-Description=Internet speed and outage recorder
+Description=Picket, internet speed and outage recorder
 
 [Service]
-ExecStart=%h/.local/bin/nms run
+ExecStart=%h/.local/bin/picket run
 Restart=on-failure
 RestartSec=30
 Nice=10

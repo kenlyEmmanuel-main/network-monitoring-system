@@ -15,8 +15,8 @@ component Cell inherits Label {
 }
 
 export component Main inherits Window {
-    title: "Network Monitor";
-    icon: @image-url("../../../packaging/nms-window.svg");
+    title: "Picket";
+    icon: @image-url("../../../packaging/picket-window.svg");
     preferred-width: 1248px;
     preferred-height: 650px;
     min-width: 520px;
@@ -122,7 +122,7 @@ export component Main inherits Window {
                 padding-left: root.narrow ? 10px : 22px;
                 padding-right: 12px;
                 spacing: 4px;
-                if !root.narrow: Label { text: "Network"; }
+                if !root.narrow: Label { text: "Picket"; }
                 if !root.narrow: Rectangle { width: 14px; }
                 for name[index] in ["Overview", "History", "Connection", "Settings"]: VerticalLayout {
                     alignment: center;

@@ -2855,35 +2855,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nms-collector"
-version = "0.1.0"
-dependencies = [
- "clap",
- "csv",
- "nms-core",
-]
-
-[[package]]
-name = "nms-core"
-version = "0.1.0"
-dependencies = [
- "jiff",
- "rusqlite",
- "serde",
- "toml",
- "ureq",
-]
-
-[[package]]
-name = "nms-window"
-version = "0.1.0"
-dependencies = [
- "nms-core",
- "slint",
- "slint-build",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3437,6 +3408,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
 dependencies = [
  "siphasher",
+]
+
+[[package]]
+name = "picket-collector"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "csv",
+ "picket-core",
+]
+
+[[package]]
+name = "picket-core"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "rusqlite",
+ "serde",
+ "toml",
+ "ureq",
+]
+
+[[package]]
+name = "picket-window"
+version = "0.1.0"
+dependencies = [
+ "picket-core",
+ "slint",
+ "slint-build",
 ]
 
 [[package]]

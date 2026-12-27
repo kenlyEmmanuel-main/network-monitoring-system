@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Picket
+Comment=Keeps watch on your connection
+Exec=picket-window
+Icon=picket-window
+Terminal=false
+Categories=Network;Monitor;
+Keywords=network;monitor;internet;speed;ISP;throttling;
+StartupNotify=true

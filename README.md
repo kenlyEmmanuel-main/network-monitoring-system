@@ -5,28 +5,28 @@ A real-time, 24/7 zero-data-loss internet traffic monitoring, bandwidth auditing
 > *Note: Yes, this project was vibe-coded! Don't judge me — I built this strictly for the purpose of gathering empirical evidence of ISP bandwidth throttling for dispute resolution.*
 
 
-## Native Rust version
+## Picket, the native Rust version
 
-`nms` records connection checks every 30 seconds and a speed test every hour. `nms-window` shows the results. Neither opens a network port.
+`picket` records connection checks every 30 seconds and a speed test every hour. `picket-window` shows the results. Neither opens a network port.
 
 ```bash
 cargo build --release
-install -Dm755 -t ~/.local/bin target/release/nms target/release/nms-window
-install -Dm644 packaging/nms.service ~/.config/systemd/user/nms.service
-install -Dm644 packaging/nms-window.desktop ~/.local/share/applications/nms-window.desktop
-install -Dm644 packaging/nms-window.svg ~/.local/share/icons/hicolor/scalable/apps/nms-window.svg
-systemctl --user enable --now nms
+install -Dm755 -t ~/.local/bin target/release/picket target/release/picket-window
+install -Dm644 packaging/picket.service ~/.config/systemd/user/picket.service
+install -Dm644 packaging/picket-window.desktop ~/.local/share/applications/picket-window.desktop
+install -Dm644 packaging/picket-window.svg ~/.local/share/icons/hicolor/scalable/apps/picket-window.svg
+systemctl --user enable --now picket
 ```
 
 | Command | Purpose |
 |---|---|
-| `nms status` | Current connection and latest tests |
-| `nms test` | Run a speed test now |
-| `nms report --days 30` | Summary by hour and by upstream network |
-| `nms export --dir ~/Downloads` | Save CSV files |
-| `nms-window` | Open the window (also "Network Monitor" in the app menu; Ctrl+1 to Ctrl+4 switch tabs) |
+| `picket status` | Current connection and latest tests |
+| `picket test` | Run a speed test now |
+| `picket report --days 30` | Summary by hour and by upstream network |
+| `picket export --dir ~/Downloads` | Save CSV files |
+| `picket-window` | Open the window (also "Picket" in the app menu; Ctrl+1 to Ctrl+4 switch tabs) |
 
-Settings are in `~/.config/nms/config.toml` and can be changed in the window; the recorder uses changes from its next check. Data is in `~/.local/share/nms/nms.db`.
+Settings are in `~/.config/picket/config.toml` and can be changed in the window; the recorder uses changes from its next check. Data is in `~/.local/share/picket/picket.db`.
 
 Wi-Fi tests are judged against half of the negotiated Wi-Fi rate or the plan speed, whichever is lower. Results can show repeated slowdowns, but cannot tell deliberate throttling from congestion.
 

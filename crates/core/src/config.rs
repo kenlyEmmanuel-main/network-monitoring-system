@@ -89,7 +89,7 @@ impl Config {
 
     fn to_toml(&self) -> String {
         format!(
-            "# Network monitor settings. Changes apply from the next check.\n\
+            "# Picket settings. Changes apply from the next check.\n\
              provider = {}\n\n\
              # Speed promised by the subscribed plan. Verdicts are recalculated from the raw\n\
              # measurements whenever this changes.\n\
@@ -116,10 +116,10 @@ impl Config {
 
 fn xdg(var: &str, fallback: &str) -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-        return Ok(PathBuf::from(dir).join("nms"));
+        return Ok(PathBuf::from(dir).join("picket"));
     }
     let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
-    Ok(PathBuf::from(home).join(fallback).join("nms"))
+    Ok(PathBuf::from(home).join(fallback).join("picket"))
 }
 
 pub fn config_path() -> Result<PathBuf> {

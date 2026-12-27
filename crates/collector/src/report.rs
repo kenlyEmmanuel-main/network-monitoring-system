@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nms_core::config::Config;
-use nms_core::db::{Db, Test};
-use nms_core::verdict::{self, Connection, Verdict};
-use nms_core::{Result, day_start, local, now};
+use picket_core::config::Config;
+use picket_core::db::{Db, Test};
+use picket_core::verdict::{self, Connection, Verdict};
+use picket_core::{Result, day_start, local, now};
 
 fn since(days: u32) -> i64 {
     now() - i64::from(days) * 86_400
@@ -108,7 +108,7 @@ fn cell<T: ToString>(v: Option<T>) -> String {
 
 pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    let path = dir.join("nms-tests.csv");
+    let path = dir.join("picket-tests.csv");
     let mut out = csv::Writer::from_path(&path)?;
     out.write_record([
         "id", "time", "origin", "repeats_test", "server", "mbps", "total_bytes", "window_bytes", "window_ms",
@@ -140,7 +140,7 @@ pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
     out.flush()?;
     println!("{}", path.display());
 
-    let path = dir.join("nms-checks.csv");
+    let path = dir.join("picket-checks.csv");
     let mut out = csv::Writer::from_path(&path)?;
     out.write_record([
         "time", "state", "router_ms", "internet_a_ms", "internet_b_ms", "dns_ms", "link", "signal_dbm", "link_mbps",

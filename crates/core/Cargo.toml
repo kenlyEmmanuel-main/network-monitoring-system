@@ -1,5 +1,5 @@
 [package]
-name = "nms-core"
+name = "picket-core"
 version.workspace = true
 edition.workspace = true
 

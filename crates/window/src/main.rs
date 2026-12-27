@@ -3,10 +3,10 @@ use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::time::Duration;
 
-use nms_core::config::{self, Config};
-use nms_core::db::{Check, Db, Test};
-use nms_core::verdict::{self, Connection, Summary, Verdict};
-use nms_core::{Result, day_start, local, now};
+use picket_core::config::{self, Config};
+use picket_core::db::{Check, Db, Test};
+use picket_core::verdict::{self, Connection, Summary, Verdict};
+use picket_core::{Result, day_start, local, now};
 use slint::{ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 slint::include_modules!();
@@ -38,7 +38,7 @@ fn say(ui: &Main, tone: Tone, text: impl AsRef<str>) {
 
 fn main() -> Result<()> {
     let ui = Main::new()?;
-    slint::set_xdg_app_id("nms-window")?;
+    slint::set_xdg_app_id("picket-window")?;
     let jobs = Rc::new(RefCell::new(Jobs::default()));
 
     let refresh = {
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
             return;
         }
         let action = if ui.get_recording() { "stop" } else { "start" };
-        match Command::new("systemctl").args(["--user", action, "nms.service"]).spawn() {
+        match Command::new("systemctl").args(["--user", action, "picket.service"]).spawn() {
             Ok(child) => {
                 jobs.recorder = Some(child);
                 ui.set_recorder_note(if action == "stop" { "Stopping" } else { "Starting" }.into());
@@ -137,17 +137,17 @@ fn collect_jobs(ui: &Main, jobs: &mut Jobs) {
         None => {}
     }
     match finished(&mut jobs.export) {
-        Some(true) => say(ui, Tone::Ok, "Saved nms-tests.csv and nms-checks.csv to Downloads."),
+        Some(true) => say(ui, Tone::Ok, "Saved picket-tests.csv and picket-checks.csv to Downloads."),
         Some(false) => say(ui, Tone::Danger, "Export failed."),
         None => {}
     }
     if finished(&mut jobs.recorder) == Some(false) {
-        say(ui, Tone::Danger, "The recorder could not be started or stopped. Is nms.service installed?");
+        say(ui, Tone::Danger, "The recorder could not be started or stopped. Is picket.service installed?");
     }
     ui.set_testing(jobs.test.is_some());
     if jobs.recorder.is_none() {
         let active = Command::new("systemctl")
-            .args(["--user", "--quiet", "is-active", "nms.service"])
+            .args(["--user", "--quiet", "is-active", "picket.service"])
             .status()
             .is_ok_and(|s| s.success());
         ui.set_recording(active);
@@ -155,10 +155,10 @@ fn collect_jobs(ui: &Main, jobs: &mut Jobs) {
     }
 }
 
-/// The `nms` program installed beside this one, or the one on PATH.
+/// The `picket` program installed beside this one, or the one on PATH.
 fn collector() -> Command {
-    let beside = std::env::current_exe().ok().map(|p| p.with_file_name("nms")).filter(|p| p.exists());
-    Command::new(beside.unwrap_or_else(|| "nms".into()))
+    let beside = std::env::current_exe().ok().map(|p| p.with_file_name("picket")).filter(|p| p.exists());
+    Command::new(beside.unwrap_or_else(|| "picket".into()))
 }
 
 fn show_settings(ui: &Main) {
@@ -203,7 +203,7 @@ fn read_form(form: &Settings) -> Result<Config> {
 
 fn update(ui: &Main) -> Result<()> {
     let cfg = Config::load()?;
-    let path = config::data_dir()?.join("nms.db");
+    let path = config::data_dir()?.join("picket.db");
     if !path.exists() {
         ui.set_summary("Nothing recorded yet. Turn on the recorder to begin.".into());
         return Ok(());

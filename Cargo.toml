@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-nms-core = { path = "crates/core" }
+picket-core = { path = "crates/core" }
 jiff = "1.1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 

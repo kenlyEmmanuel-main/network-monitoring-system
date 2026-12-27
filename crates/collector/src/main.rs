@@ -6,16 +6,16 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use nms_core::config::{self, Config};
-use nms_core::db::Db;
-use nms_core::probe::{self, ENDPOINTS};
-use nms_core::verdict::{self, Connection, Verdict};
-use nms_core::{Result, day_start, now};
+use picket_core::config::{self, Config};
+use picket_core::db::Db;
+use picket_core::probe::{self, ENDPOINTS};
+use picket_core::verdict::{self, Connection, Verdict};
+use picket_core::{Result, day_start, now};
 
 const REPEAT_DELAY: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
-#[command(name = "nms", version, about = "Records internet speed and outages")]
+#[command(name = "picket", version, about = "Records internet speed and outages")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -46,14 +46,14 @@ enum Command {
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
-        eprintln!("nms: {e}");
+        eprintln!("picket: {e}");
         std::process::exit(1);
     }
 }
 
 fn run(cli: Cli) -> Result<()> {
     let cfg = Config::load()?;
-    let db = Db::open(&config::data_dir()?.join("nms.db"))?;
+    let db = Db::open(&config::data_dir()?.join("picket.db"))?;
     match cli.command {
         Command::Run => collect(&db, cfg),
         Command::Test => {
