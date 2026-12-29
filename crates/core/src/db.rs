@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, Row, params};
+use rusqlite::{Connection, OpenFlags, Row, TransactionBehavior, params};
 
 use crate::Result;
 use crate::link::Link;
@@ -59,14 +59,61 @@ CREATE TRIGGER IF NOT EXISTS events_no_delete BEFORE DELETE ON events
 
 /// Added after version 1. Older rows keep NULL, meaning not recorded.
 const ADD_NETWORK: &str = "
-BEGIN;
 ALTER TABLE checks ADD COLUMN ssid TEXT;
 ALTER TABLE checks ADD COLUMN freq_mhz INTEGER;
 ALTER TABLE tests ADD COLUMN ssid TEXT;
 ALTER TABLE tests ADD COLUMN freq_mhz INTEGER;
-PRAGMA user_version = 2;
-COMMIT;
 ";
+
+/// Added after version 2. Direct DNS results are a state plus a time, so that NULL only ever
+/// means not recorded.
+const ADD_DIRECT_DNS: &str = "
+ALTER TABLE checks ADD COLUMN dns_router TEXT;
+ALTER TABLE checks ADD COLUMN dns_router_ms REAL;
+ALTER TABLE checks ADD COLUMN dns_public TEXT;
+ALTER TABLE checks ADD COLUMN dns_public_ms REAL;
+ALTER TABLE checks ADD COLUMN during_test INTEGER;
+ALTER TABLE checks ADD COLUMN on_ac INTEGER;
+";
+
+const VERSION: i64 = 3;
+
+/// What one DNS server did when asked directly.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum DnsReply {
+    #[default]
+    NotMeasured,
+    /// Any valid answer, including "no such name", with its time in milliseconds.
+    Answered(f64),
+    /// The server replied that it could not look the name up.
+    Failed,
+    TimedOut,
+    /// The question could not be sent from this laptop.
+    NotSent,
+}
+
+impl DnsReply {
+    fn columns(self) -> (Option<&'static str>, Option<f64>) {
+        match self {
+            Self::NotMeasured => (None, None),
+            Self::Answered(ms) => (Some("answered"), Some(ms)),
+            Self::Failed => (Some("failed"), None),
+            Self::TimedOut => (Some("timed out"), None),
+            Self::NotSent => (Some("not sent"), None),
+        }
+    }
+
+    fn read(r: &Row, at: usize) -> rusqlite::Result<Self> {
+        let state: Option<String> = r.get(at)?;
+        Ok(match state.as_deref() {
+            Some("answered") => Self::Answered(r.get(at + 1)?),
+            Some("failed") => Self::Failed,
+            Some("timed out") => Self::TimedOut,
+            Some("not sent") => Self::NotSent,
+            _ => Self::NotMeasured,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Check {
@@ -74,8 +121,15 @@ pub struct Check {
     pub gateway_ms: Option<f64>,
     pub inet_a_ms: Option<f64>,
     pub inet_b_ms: Option<f64>,
+    /// The laptop's own lookup, which is often answered from its memory.
     pub dns_ms: Option<f64>,
     pub link: Link,
+    pub dns_router: DnsReply,
+    pub dns_public: DnsReply,
+    /// A speed test was downloading, so the times are not normal ones.
+    pub during_test: Option<bool>,
+    /// The charger had power.
+    pub on_ac: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,30 +172,61 @@ impl Db {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        let mut db = Self(conn);
+        if db.version()? > VERSION {
+            return Err("this database was written by a newer version of Picket".into());
+        }
+        let conn = &db.0;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(SCHEMA)?;
-        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if version < 2 {
-            conn.execute_batch(ADD_NETWORK)?;
-        }
-        Ok(Self(conn))
+        db.upgrade()?;
+        Ok(db)
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
-        Ok(Self(conn))
+        let db = Self(conn);
+        if db.version()? < VERSION {
+            return Err("restart the recorder to finish updating Picket".into());
+        }
+        Ok(db)
+    }
+
+    fn version(&self) -> Result<i64> {
+        Ok(self.0.pragma_query_value(None, "user_version", |r| r.get(0))?)
+    }
+
+    fn upgrade(&mut self) -> Result<()> {
+        if self.version()? < VERSION {
+            let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Another `picket` command may have upgraded while this one waited for the lock.
+            let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if version < 2 {
+                tx.execute_batch(ADD_NETWORK)?;
+            }
+            if version < 3 {
+                tx.execute_batch(ADD_DIRECT_DNS)?;
+                tx.pragma_update(None, "user_version", VERSION)?;
+            }
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     pub fn add_check(&self, c: &Check) -> Result<()> {
+        let (router, router_ms) = c.dns_router.columns();
+        let (public, public_ms) = c.dns_public.columns();
         self.0.execute(
             "INSERT INTO checks (ts, gateway_ms, inet_a_ms, inet_b_ms, dns_ms, link, signal_dbm, link_mbps,
-                                 ssid, freq_mhz)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                 ssid, freq_mhz, dns_router, dns_router_ms, dns_public, dns_public_ms,
+                                 during_test, on_ac)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 c.ts, c.gateway_ms, c.inet_a_ms, c.inet_b_ms, c.dns_ms,
-                c.link.kind, c.link.signal_dbm, c.link.mbps, c.link.ssid, c.link.freq_mhz
+                c.link.kind, c.link.signal_dbm, c.link.mbps, c.link.ssid, c.link.freq_mhz,
+                router, router_ms, public, public_ms, c.during_test, c.on_ac
             ],
         )?;
         Ok(())
@@ -167,6 +252,15 @@ impl Db {
             params![ts, kind, detail],
         )?;
         Ok(())
+    }
+
+    /// When an event of this kind and detail was last recorded.
+    pub fn last_event(&self, kind: &str, detail: &str) -> Result<Option<i64>> {
+        Ok(self.0.query_row(
+            "SELECT MAX(ts) FROM events WHERE kind = ?1 AND detail = ?2",
+            [kind, detail],
+            |r| r.get(0),
+        )?)
     }
 
     /// Checks since `since`, oldest first.
@@ -199,7 +293,8 @@ impl Db {
 
     fn query_checks(&self, tail: &str, since: i64) -> Result<Vec<Check>> {
         let sql = format!(
-            "SELECT ts, gateway_ms, inet_a_ms, inet_b_ms, dns_ms, link, signal_dbm, link_mbps, ssid, freq_mhz
+            "SELECT ts, gateway_ms, inet_a_ms, inet_b_ms, dns_ms, link, signal_dbm, link_mbps, ssid, freq_mhz,
+                    dns_router, dns_router_ms, dns_public, dns_public_ms, during_test, on_ac
              FROM checks {tail}"
         );
         let mut stmt = self.0.prepare(&sql)?;
@@ -211,6 +306,10 @@ impl Db {
                 inet_b_ms: r.get(3)?,
                 dns_ms: r.get(4)?,
                 link: read_link(r, 5)?,
+                dns_router: DnsReply::read(r, 10)?,
+                dns_public: DnsReply::read(r, 12)?,
+                during_test: r.get(14)?,
+                on_ac: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -270,11 +369,15 @@ mod tests {
         for _ in 0..2 {
             let db = Db::open(&path).unwrap();
             let link = Link { ssid: Some("home".into()), freq_mhz: Some(5180), ..Link::default() };
-            db.add_check(&Check { ts: 6, link, ..Check::default() }).unwrap();
+            let (dns_router, dns_public) = (DnsReply::TimedOut, DnsReply::Answered(12.5));
+            db.add_check(&Check { ts: 6, link, dns_router, dns_public, on_ac: Some(false), ..Check::default() }).unwrap();
         }
         let checks = Db::open_read_only(&path).unwrap().checks(0).unwrap();
         assert_eq!((checks.len(), checks[0].link.signal_dbm, &checks[0].link.ssid), (3, Some(-60), &None));
         assert_eq!((checks[2].link.ssid.as_deref(), checks[2].link.freq_mhz), (Some("home"), Some(5180)));
+        assert_eq!((checks[0].dns_router, checks[0].on_ac), (DnsReply::NotMeasured, None));
+        assert_eq!((checks[2].dns_router, checks[2].dns_public), (DnsReply::TimedOut, DnsReply::Answered(12.5)));
+        assert_eq!((checks[2].during_test, checks[2].on_ac), (None, Some(false)));
         std::fs::remove_file(&path).unwrap();
     }
 

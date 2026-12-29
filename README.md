@@ -53,7 +53,7 @@ Picket has two parts. The **recorder** runs in the background from login. The **
 | Overview | Speed, ping, time online, speed chart, **Test now**, **Export CSV**, recorder on/off |
 | History | Every speed test and its result |
 | Connection | Router, internet and DNS response, Wi-Fi network and signal, recent faults |
-| Settings | Provider, plan speed, slow limit, test schedule |
+| Settings | Provider, plan speed, slow limit, test schedule, alerts |
 
 The same information is available in a terminal:
 
@@ -66,18 +66,32 @@ The same information is available in a terminal:
 
 Nothing is recorded while the PC sleeps. That time is a gap, not an outage.
 
+### Alerts
+
+Picket sends a desktop notification when something needs your attention. Turn this off under **Settings**.
+
+| Alert | When |
+|---|---|
+| Internet is down | 3 failed checks in a row over at least a minute |
+| Internet is back | 2 good checks, if you were told it was down |
+| Internet keeps dropping | It fails again within 15 minutes; further short drops stay quiet, but one lasting 15 minutes is announced |
+| Internet is slow | Both servers were slow, at most once every 6 hours |
+
+Notifications need the `notify-send` command, which most Linux desktops include.
+
 ## What it tests
 
 | Test | How often | How |
 |---|---|---|
 | Router | Every 30 seconds | Times a connection to your router |
 | Internet | Every 30 seconds | Times connections to Cloudflare and Google |
-| DNS | Every 30 seconds | Times looking up a website's address |
+| DNS | Every 30 seconds | Looks up a website's address the usual way, then asks the router and Google directly, because the usual way is often answered from memory |
 | Speed | Every hour | Downloads for 5 seconds over 4 connections and counts the bytes |
 | Repeat | 1 minute after a slow result | Runs the speed test again on the other server |
 
 - Speed tests alternate between Cloudflare and kernel.org. The first second is ignored because downloads start slowly.
 - Each test also records the Wi-Fi network, band, signal and link rate, other traffic on this PC, and broken connections.
+- Checks made while a speed test is downloading are marked, and left out of the ping figures.
 - Test downloads are thrown away. Automatic tests stop for the day at 5 GB.
 - To identify the network carrying your traffic, your public IP address is sent to [ipinfo.io](https://ipinfo.io) after each Cloudflare test.
 
@@ -99,6 +113,7 @@ After at least 24 usable tests over 3 days, Picket also looks for a pattern. **S
 |---|---|
 | Router and internet both respond slowly | Wi-Fi or router |
 | Router is fine, internet fails | Provider or beyond |
+| DNS through the router fails, Google answers | The router, or the DNS servers it passes requests to |
 | Slow at the same hours every day | Throttling or evening congestion |
 | Slow all the time | Wi-Fi, a line fault, or a lower plan than expected |
 | Slow on Wi-Fi, normal on cable | Wi-Fi |
@@ -128,7 +143,7 @@ systemctl --user start picket
 
 **Update:** run `git pull`, repeat the build and install commands above, then `systemctl --user restart picket`.
 
-**Go back:** `v0.1.0` is the first documented version. Back up your data, then run `git checkout v0.1.0`, build, install and restart as above. `git checkout main` returns to the latest version.
+**Go back:** each version has a tag, such as `v0.1.0`. Back up your data, then run `git checkout v0.1.0`, delete the `alerts` line from the settings file because 0.1 does not know it, and build, install and restart as above. Your measurements work in both versions. `git checkout main` returns to the latest version.
 
 **Uninstall:** your measurements and settings are kept unless you delete the two folders above.
 
@@ -158,8 +173,8 @@ Run the tests with `cargo test --workspace`. They use only this PC, not the inte
 Planned, not built yet:
 
 1. **Portable app:** one file with the font included, a "Start at login" switch, and results that can be compared between PCs.
-2. **Alerts** for outages, recoveries and confirmed slowdowns.
-3. **Better evidence:** upload tests and a one-page report for the provider.
+2. **Fault notes:** mark a fault as a power cut or anything else.
+3. **Better evidence:** ping during speed tests, upload tests and a one-page report for the provider.
 4. **Separate histories** for each network. Until then, turn recording off when using another network.
 5. **Whole-house traffic** from the router, if it provides it.
 6. **Phone access** through a password-protected page.

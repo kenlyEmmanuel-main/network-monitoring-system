@@ -1,9 +1,12 @@
 //! Measurements, storage and verdict rules shared by the collector and the window.
 
+pub mod alert;
 pub mod config;
 pub mod db;
 pub mod link;
+pub mod lock;
 pub mod probe;
+pub mod suspend;
 pub mod verdict;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

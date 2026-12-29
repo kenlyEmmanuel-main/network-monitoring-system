@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "picket-collector"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "csv",
@@ -3421,7 +3421,7 @@ dependencies = [
 
 [[package]]
 name = "picket-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "rusqlite",
@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "picket-window"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "picket-core",
  "slint",

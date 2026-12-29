@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use picket_core::config::Config;
-use picket_core::db::{Db, Test};
-use picket_core::verdict::{self, Connection, Verdict};
+use picket_core::db::{Db, DnsReply, Test};
+use picket_core::verdict::{self, Connection, DnsState, Verdict};
 use picket_core::{Result, day_start, local, now};
 
 fn since(days: u32) -> i64 {
@@ -31,6 +31,17 @@ pub fn status(db: &Db, cfg: &Config) -> Result<()> {
         ),
         None => println!("Connection:  nothing recorded yet"),
     }
+    let recent = db.checks(now() - 10 * cfg.check_interval_secs as i64)?;
+    println!(
+        "DNS:         {}",
+        match verdict::dns_state(&recent) {
+            DnsState::NotMeasured => "not measured",
+            DnsState::Working => "working",
+            DnsState::RouterPathFailing => "asking through the router fails, a public server answers",
+            DnsState::Failing => "failing both through the router and with a public server",
+            DnsState::Unclear => "unclear",
+        }
+    );
     println!("Test data:   {} MB today", db.bytes_since(day_start(now()), true)? / 1_000_000);
     let tests = db.tests(since(30))?;
     if let Some(t) = tests.last()
@@ -110,6 +121,18 @@ fn cell<T: ToString>(v: Option<T>) -> String {
     v.map_or_else(String::new, |v| v.to_string())
 }
 
+/// The state and time columns of a direct DNS question, worded as in the database.
+fn dns_cells(reply: DnsReply) -> [String; 2] {
+    let (state, ms) = match reply {
+        DnsReply::NotMeasured => ("", None),
+        DnsReply::Answered(ms) => ("answered", Some(ms)),
+        DnsReply::Failed => ("failed", None),
+        DnsReply::TimedOut => ("timed out", None),
+        DnsReply::NotSent => ("not sent", None),
+    };
+    [state.into(), cell(ms)]
+}
+
 pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join("picket-tests.csv");
@@ -150,8 +173,11 @@ pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
     let mut out = csv::Writer::from_path(&path)?;
     out.write_record([
         "time", "state", "router_ms", "internet_a_ms", "internet_b_ms", "dns_ms", "link", "wifi_name", "wifi_mhz", "signal_dbm", "link_mbps",
+        "dns_router", "dns_router_ms", "dns_public", "dns_public_ms", "during_test", "on_ac",
     ])?;
     for c in db.checks(since(days))? {
+        let [router, router_ms] = dns_cells(c.dns_router);
+        let [public, public_ms] = dns_cells(c.dns_public);
         out.write_record([
             local(c.ts).strftime("%Y-%m-%dT%H:%M:%S%:z").to_string(),
             verdict::connection(&c).to_string(),
@@ -164,6 +190,12 @@ pub fn export(db: &Db, cfg: &Config, days: u32, dir: &Path) -> Result<()> {
             cell(c.link.freq_mhz),
             cell(c.link.signal_dbm),
             cell(c.link.mbps),
+            router,
+            router_ms,
+            public,
+            public_ms,
+            cell(c.during_test),
+            cell(c.on_ac),
         ])?;
     }
     out.flush()?;

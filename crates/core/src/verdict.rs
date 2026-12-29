@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::config::Config;
-use crate::db::{Check, Test};
+use crate::db::{Check, DnsReply, Test};
 use crate::local;
 
 /// Below this signal the Wi-Fi link itself is suspect.
@@ -43,6 +43,54 @@ pub fn connection(c: &Check) -> Connection {
         (true, false, _) => Connection::DnsFault,
         (false, _, true) => Connection::Outage,
         (false, _, false) => Connection::LocalFault,
+    }
+}
+
+/// What the direct DNS questions say. Never part of `connection`, so history stays comparable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsState {
+    NotMeasured,
+    Working,
+    /// Asking through the router failed several times while a public server answered. The
+    /// router passes questions on, so the cause may lie beyond it.
+    RouterPathFailing,
+    /// Neither way worked although the internet was reachable.
+    Failing,
+    /// Too few or mixed results.
+    Unclear,
+}
+
+/// Judged from the most recent checks, oldest first.
+pub fn dns_state(recent: &[Check]) -> DnsState {
+    let measured = |r: DnsReply| !matches!(r, DnsReply::NotMeasured | DnsReply::NotSent);
+    let answered = |r: DnsReply| matches!(r, DnsReply::Answered(_));
+    let mut checks = recent
+        .iter()
+        .rev()
+        .filter(|c| c.during_test != Some(true) && measured(c.dns_router) && measured(c.dns_public))
+        .take(5)
+        .peekable();
+    let Some(newest) = checks.peek().copied() else {
+        return DnsState::NotMeasured;
+    };
+    if answered(newest.dns_router) {
+        return DnsState::Working;
+    }
+    let router_path = |c: &Check| !answered(c.dns_router) && answered(c.dns_public);
+    let neither = |c: &Check| {
+        !answered(c.dns_router)
+            && !answered(c.dns_public)
+            && (c.inet_a_ms.is_some() || c.inet_b_ms.is_some())
+    };
+    let (path_count, neither_count) = checks.fold((0, 0), |(p, n), c| {
+        (p + u32::from(router_path(c)), n + u32::from(neither(c)))
+    });
+    if router_path(newest) && path_count >= 3 {
+        DnsState::RouterPathFailing
+    } else if neither(newest) && neither_count >= 3 {
+        DnsState::Failing
+    } else {
+        DnsState::Unclear
     }
 }
 
@@ -294,6 +342,35 @@ mod tests {
         assert_eq!(connection(&c), Connection::Outage);
         assert_eq!(connection(&Check::default()), Connection::LocalFault);
         assert_eq!(connection(&Check { inet_b_ms: ok, dns_ms: ok, ..Check::default() }), Connection::Online);
+    }
+
+    #[test]
+    fn dns_blames_the_router_path_only_after_repeated_failures() {
+        use DnsReply::{Answered, Failed, NotMeasured, NotSent, TimedOut};
+        let ok = Answered(5.0);
+        let check = |dns_router, dns_public| Check {
+            inet_a_ms: Some(5.0),
+            dns_router,
+            dns_public,
+            ..Check::default()
+        };
+        let good = check(ok, ok);
+        let path = check(TimedOut, ok);
+        let both = check(Failed, TimedOut);
+        let unmeasured = check(NotSent, NotMeasured);
+        let busy = Check { during_test: Some(true), ..good.clone() };
+        let offline = Check { inet_a_ms: None, ..both.clone() };
+        let state = |c: &[&Check]| dns_state(&c.iter().map(|&c| c.clone()).collect::<Vec<_>>());
+
+        assert_eq!(state(&[]), DnsState::NotMeasured);
+        assert_eq!(state(&[&unmeasured, &busy]), DnsState::NotMeasured);
+        assert_eq!(state(&[&path, &path, &path, &good]), DnsState::Working);
+        assert_eq!(state(&[&path, &good, &path, &unmeasured, &path, &busy]), DnsState::RouterPathFailing);
+        assert_eq!(state(&[&both, &both, &both]), DnsState::Failing);
+        assert_eq!(state(&[&good, &path, &path]), DnsState::Unclear);
+        assert_eq!(state(&[&offline, &offline, &offline]), DnsState::Unclear);
+        // Older than the last five measured checks.
+        assert_eq!(state(&[&path, &path, &good, &good, &good, &good, &path]), DnsState::Unclear);
     }
 
     #[test]

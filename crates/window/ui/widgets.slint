@@ -202,10 +202,10 @@ export component Stat inherits VerticalLayout {
     in property <bool> big;
     padding-top: 10px;
     padding-bottom: 12px;
-    padding-right: 22px;
+    padding-right: root.narrow ? 10px : 22px;
     spacing: 6px;
     HorizontalLayout {
-        spacing: 8px;
+        spacing: root.narrow ? 6px : 8px;
         Label { text: root.title; color: Theme.dim; }
         if root.narrow: Label { text: root.word; color: Theme.tone(root.tone); overflow: elide; horizontal-stretch: 1; }
     }

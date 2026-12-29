@@ -1,18 +1,21 @@
 //! Network measurements: reachability checks and counted-bytes download tests.
 
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Read};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::db::{Check, Test};
-use crate::link::Link;
-use crate::now;
+use crate::db::{Check, DnsReply, Test};
+use crate::link::{self, Link};
+use crate::suspend::SleepWatch;
+use crate::{lock, now};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const RESEND: Duration = Duration::from_secs(1);
 const STREAMS: usize = 4;
 /// Excluded from the measured window so TCP ramp-up does not lower the result.
 const RAMP_UP: Duration = Duration::from_secs(1);
@@ -40,12 +43,88 @@ fn tcp_ms(addr: SocketAddr) -> Option<f64> {
     Some(start.elapsed().as_secs_f64() * 1000.0)
 }
 
+/// An A record query for `name`, asking the server to resolve it.
+fn dns_packet(id: u16, name: &str) -> Vec<u8> {
+    let mut packet = id.to_be_bytes().to_vec();
+    packet.extend([1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        packet.push(label.len() as u8);
+        packet.extend(label.bytes());
+    }
+    packet.extend([0, 0, 1, 0, 1]);
+    packet
+}
+
+/// The reply code, or `None` when `reply` does not answer `query`.
+fn dns_code(query: &[u8], reply: &[u8]) -> Option<u8> {
+    if reply.len() < 12 {
+        return None;
+    }
+    // Servers may leave the question out of an error.
+    let code = reply[3] & 0x0f;
+    if reply[..2] == query[..2] && reply[2] & 0x80 != 0 && reply[4..6] == [0, 0] && code != 0 {
+        return Some(code);
+    }
+    let question = &query[12..];
+    let echoed = reply.get(12..12 + question.len())?;
+    (reply[..2] == query[..2]
+        && reply[2] & 0x80 != 0
+        && reply[4..6] == [0, 1]
+        && echoed.eq_ignore_ascii_case(question))
+    .then_some(code)
+}
+
+/// Asks one DNS server directly, resending once in case a packet went missing.
+fn dns_query(server: SocketAddr, name: &str) -> DnsReply {
+    let query = dns_packet(RandomState::new().hash_one(name) as u16, name);
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return DnsReply::NotSent;
+    };
+    let start = Instant::now();
+    if socket.connect(server).and_then(|()| socket.send(&query)).is_err() {
+        return DnsReply::NotSent;
+    }
+    let mut resent = false;
+    let mut reply = [0; 512];
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= TIMEOUT {
+            return DnsReply::TimedOut;
+        }
+        if !resent && elapsed >= RESEND {
+            // The first query is still waiting for its answer, so a failure here is silence.
+            let _ = socket.send(&query);
+            resent = true;
+        }
+        let until = if resent { TIMEOUT } else { RESEND };
+        let wait = until.saturating_sub(elapsed).max(Duration::from_millis(1));
+        if socket.set_read_timeout(Some(wait)).is_err() {
+            return DnsReply::NotSent;
+        }
+        // An ICMP error or a stray packet is not an answer; keep waiting.
+        let Ok(n) = socket.recv(&mut reply) else { continue };
+        match dns_code(&query, &reply[..n]) {
+            Some(0 | 3) => return DnsReply::Answered(start.elapsed().as_secs_f64() * 1000.0),
+            Some(_) => return DnsReply::Failed,
+            None => {}
+        }
+    }
+}
+
 fn dns_ms() -> Option<f64> {
+    static WAITING: AtomicU32 = AtomicU32::new(0);
+    // A stuck resolver would otherwise collect one more thread per check. A few are allowed, so
+    // that one slow lookup does not count against the next check.
+    if WAITING.fetch_add(1, Ordering::Relaxed) >= 4 {
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
     let (tx, rx) = mpsc::channel();
     // The system resolver has no timeout parameter, so wait on it from outside.
     thread::spawn(move || {
         let start = Instant::now();
         let ok = ("speed.cloudflare.com", 443).to_socket_addrs().is_ok_and(|mut a| a.next().is_some());
+        WAITING.fetch_sub(1, Ordering::Relaxed);
         let _ = tx.send(ok.then(|| start.elapsed().as_secs_f64() * 1000.0));
     });
     rx.recv_timeout(TIMEOUT).ok().flatten()
@@ -55,18 +134,38 @@ pub fn check() -> Check {
     let ts = now();
     let link = Link::current();
     let gateway = link.gateway;
+    let downloading = lock::is_downloading().ok();
+    // A name nobody has asked for before, so no cache can answer for the server.
+    let name = format!("p{:016x}.example.com", RandomState::new().hash_one(ts));
+    let name = name.as_str();
     thread::scope(|s| {
+        let router = s.spawn(move || {
+            gateway.map_or(DnsReply::NotMeasured, |g| dns_query((g, 53).into(), name))
+        });
+        let public = s.spawn(move || dns_query((Ipv4Addr::new(8, 8, 8, 8), 53).into(), name));
         let gw = s.spawn(move || gateway.and_then(|g| tcp_ms((g, 80).into())));
         let a = s.spawn(|| tcp_ms((Ipv4Addr::new(1, 1, 1, 1), 443).into()));
         let b = s.spawn(|| tcp_ms((Ipv4Addr::new(8, 8, 8, 8), 443).into()));
         let dns_ms = dns_ms();
+        let gateway_ms = gw.join().ok().flatten();
+        let inet_a_ms = a.join().ok().flatten();
+        let inet_b_ms = b.join().ok().flatten();
+        let dns_router = router.join().unwrap_or_default();
+        let dns_public = public.join().unwrap_or_default();
+        // Read again only now, so a test that started during the probes is seen.
+        let during_test =
+            downloading.zip(lock::is_downloading().ok()).map(|(before, after)| before || after);
         Check {
             ts,
-            gateway_ms: gw.join().ok().flatten(),
-            inet_a_ms: a.join().ok().flatten(),
-            inet_b_ms: b.join().ok().flatten(),
+            gateway_ms,
+            inet_a_ms,
+            inet_b_ms,
             dns_ms,
             link,
+            dns_router,
+            dns_public,
+            during_test,
+            on_ac: link::on_ac(),
         }
     })
 }
@@ -175,7 +274,12 @@ pub fn speed_test(endpoint: &Endpoint, secs: u64, origin: &str, confirms: Option
     let ts = now();
     let mut link = Link::current();
     let before = link.rx_bytes();
+    let mut watch = SleepWatch::start();
+    // Only marks overlapping checks, so a lock failure does not stop the test.
+    let marker = lock::start_download();
     let d = download(endpoint.url, Duration::from_secs(secs));
+    drop(marker);
+    let slept = !watch.slept().is_zero();
     let received = link.rx_bytes().saturating_sub(before);
     // Wi-Fi lowers its rate when idle, so read it again straight after the download.
     let after = Link::current();
@@ -196,7 +300,10 @@ pub fn speed_test(endpoint: &Endpoint, secs: u64, origin: &str, confirms: Option
         window_ms: d.window_ms,
         other_bytes: received.saturating_sub(own),
         cuts: d.cuts,
-        error: d.error.or_else(|| moved.then(|| "network link changed".into())),
+        error: slept
+            .then(|| "the laptop slept during the test".into())
+            .or(d.error)
+            .or_else(|| moved.then(|| "network link changed".into())),
         link,
         upstream: (endpoint.name == "cloudflare").then(upstream).flatten(),
     }
@@ -248,6 +355,57 @@ mod tests {
         assert!(d.error.is_none(), "{:?}", d.error);
         assert!(d.cuts >= 4, "{}", d.cuts);
         assert!(d.window_bytes > 1_000_000);
+    }
+
+    /// A DNS server that ignores the first `ignore` queries and then replies with `rcode`,
+    /// spoiling the id when `wrong_id` is set.
+    fn dns_server(ignore: usize, rcode: u8, wrong_id: bool) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = socket.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buf = [0; 512];
+            for seen in 0.. {
+                let Ok((n, from)) = socket.recv_from(&mut buf) else { break };
+                if seen < ignore {
+                    continue;
+                }
+                let mut reply = buf[..n].to_vec();
+                reply[0] ^= u8::from(wrong_id);
+                reply[2] |= 0x80;
+                reply[3] = 0x80 | rcode;
+                socket.send_to(&reply, from).unwrap();
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn any_lookup_result_is_an_answer_and_a_server_error_is_not() {
+        let ask = |rcode| dns_query(dns_server(0, rcode, false), "a1.example.com");
+        assert!(matches!(ask(0), DnsReply::Answered(_)));
+        assert!(matches!(ask(3), DnsReply::Answered(_)));
+        assert_eq!(ask(2), DnsReply::Failed);
+    }
+
+    #[test]
+    fn an_error_without_the_question_still_counts() {
+        let query = dns_packet(7, "a1.example.com");
+        let header = |code: u8| [query[0], query[1], 0x81, 0x80 | code, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(dns_code(&query, &header(2)), Some(2));
+        assert_eq!(dns_code(&query, &header(0)), None);
+        assert_eq!(dns_code(&query, &[]), None);
+    }
+
+    #[test]
+    fn a_reply_with_the_wrong_id_is_silence() {
+        let reply = dns_query(dns_server(0, 0, true), "a1.example.com");
+        assert_eq!(reply, DnsReply::TimedOut);
+    }
+
+    #[test]
+    fn a_lost_query_is_sent_again() {
+        let reply = dns_query(dns_server(1, 0, false), "a1.example.com");
+        assert!(matches!(reply, DnsReply::Answered(ms) if ms >= 1000.0), "{reply:?}");
     }
 
     #[test]

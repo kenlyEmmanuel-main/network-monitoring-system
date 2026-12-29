@@ -6,7 +6,7 @@ export { Tone }
 export struct TestRow { time: string, speed: string, server: string, link: string, verdict: string, tone: Tone }
 export struct FaultRow { when: string, length: string, kind: string, tone: Tone }
 export struct Reading { value: string, word: string, tone: Tone, fraction: float }
-export struct Settings { provider: string, plan: string, verified: bool, slow: string, interval: string, length: string, cap: string }
+export struct Settings { provider: string, plan: string, verified: bool, slow: string, interval: string, length: string, cap: string, alerts: bool }
 
 component Cell inherits Label {
     in property <length> column;
@@ -62,6 +62,9 @@ export component Main inherits Window {
     in property <string> internet-a;
     in property <string> internet-b;
     in property <string> dns;
+    in property <string> dns-router;
+    in property <string> dns-public;
+    in property <string> dns-warning;
     in property <string> link;
     in property <string> network;
     in property <string> signal;
@@ -292,7 +295,10 @@ export component Main inherits Window {
                         Row { first: true; title: "Internet"; note: "Cloudflare. Amber line."; value: root.internet-a; }
                         Row { title: "Internet"; note: "Google"; value: root.internet-b; }
                         Row { title: "Router"; note: "White line. Above about 20 ms points to Wi-Fi."; value: root.router; }
-                        Row { title: "DNS"; note: "Finding addresses. Often remembered."; value: root.dns; }
+                        Row { title: "DNS"; note: "This laptop's own lookup, often remembered"; value: root.dns; }
+                        Row { title: "DNS, router"; value: root.dns-router; }
+                        Row { title: "DNS, Google"; value: root.dns-public; }
+                        if root.dns-warning != "": Note { text: root.dns-warning; color: Theme.warning; }
                     }
                     details-right := VerticalLayout {
                         x: details.right-x;
@@ -339,6 +345,8 @@ export component Main inherits Window {
                         Row { first: true; title: "Test every"; note: "minutes"; Field { label: "Test every, minutes"; text <=> root.form.interval; edited => { root.changed-form = true; } accepted => { root.save(); } } }
                         Row { title: "Test length"; note: "seconds"; Field { label: "Test length, seconds"; text <=> root.form.length; edited => { root.changed-form = true; } accepted => { root.save(); } } }
                         Row { title: "Daily limit"; note: "GB, automatic tests only"; Field { label: "Daily limit, GB"; text <=> root.form.cap; edited => { root.changed-form = true; } accepted => { root.save(); } } }
+                        Heading { text: "Notifications"; }
+                        Row { first: true; title: "Alerts"; note: "Outages, recoveries and confirmed slowdowns"; Toggle { label: "Alerts"; checked: root.form.alerts; clicked => { root.form.alerts = !root.form.alerts; root.changed-form = true; } } }
                         Rectangle { height: 12px; }
                         HorizontalLayout {
                             spacing: 8px;

@@ -4,8 +4,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use picket_core::config::{self, Config};
-use picket_core::db::{Check, Db, Test};
-use picket_core::verdict::{self, Connection, Summary, Verdict};
+use picket_core::db::{Check, Db, DnsReply, Test};
+use picket_core::verdict::{self, Connection, DnsState, Summary, Verdict};
 use picket_core::{Result, day_start, local, now};
 use slint::{ModelRc, SharedString, Timer, TimerMode, VecModel};
 
@@ -51,7 +51,7 @@ fn main() -> Result<()> {
                 Ok(()) => {}
                 Err(e) => {
                     failed.set(true);
-                    say(&ui, Tone::Danger, e.to_string());
+                    say(&ui, Tone::Danger, capital(&e.to_string()));
                 }
             }
         }
@@ -174,6 +174,7 @@ fn show_settings(ui: &Main) {
         interval: cfg.test_interval_mins.to_string().into(),
         length: cfg.test_secs.to_string().into(),
         cap: (cfg.daily_cap_mb as f64 / 1000.0).to_string().into(),
+        alerts: cfg.alerts,
     });
     ui.set_changed_form(damaged);
 }
@@ -197,12 +198,18 @@ fn read_form(form: &Settings) -> Result<Config> {
         test_interval_mins: whole(&form.interval, "the test interval")?,
         test_secs: whole(&form.length, "test length")?,
         daily_cap_mb: (cap * 1000.0).round() as u64,
+        alerts: form.alerts,
+        // Settings without a field here keep their values. A damaged file has none to keep,
+        // which the message on screen says before anything is saved over it.
         ..Config::load().unwrap_or_default()
     })
 }
 
 fn update(ui: &Main) -> Result<()> {
-    let cfg = Config::load()?;
+    // Said first because only one line is shown.
+    let cfg = Config::load().map_err(|e| {
+        format!("Settings are damaged. Saving replaces them and keeps the old file as config.toml.bak. {e}")
+    })?;
     let path = config::data_dir()?.join("picket.db");
     if !path.exists() {
         ui.set_summary("Nothing recorded yet. Turn on the recorder to begin.".into());
@@ -247,6 +254,21 @@ fn millis(v: Option<f64>) -> SharedString {
         Some(..1.0) => "Under 1 ms".into(),
         Some(v) => format!("{v:.0} ms").into(),
     }
+}
+
+fn dns_reply(reply: DnsReply) -> SharedString {
+    match reply {
+        DnsReply::NotMeasured => "—".into(),
+        DnsReply::Answered(ms) => millis(Some(ms)),
+        DnsReply::Failed => "Failed".into(),
+        DnsReply::TimedOut => "No reply".into(),
+        DnsReply::NotSent => "Not sent".into(),
+    }
+}
+
+/// The quicker of the two internet replies.
+fn fastest(c: &Check) -> Option<f64> {
+    [c.inet_a_ms, c.inet_b_ms].into_iter().flatten().reduce(f64::min)
 }
 
 fn duration(secs: i64) -> String {
@@ -304,16 +326,30 @@ fn show_checks(ui: &Main, cfg: &Config, checks: &[Check], now: i64) {
 
     let Some(c) = last else {
         ui.set_response(reading("—", "No data", Tone::Muted, 0.0));
-        for set in [Main::set_internet_a, Main::set_internet_b, Main::set_router, Main::set_dns, Main::set_link, Main::set_signal] {
+        for set in [
+            Main::set_internet_a,
+            Main::set_internet_b,
+            Main::set_router,
+            Main::set_dns,
+            Main::set_dns_router,
+            Main::set_dns_public,
+            Main::set_link,
+            Main::set_signal,
+        ] {
             set(ui, "—".into());
         }
+        ui.set_dns_warning("".into());
         ui.set_network("".into());
         ui.set_signal_tone(Tone::Muted);
         draw_response(ui, checks, now, max_gap);
         return;
     };
     let state = verdict::connection(c);
-    let best = [c.inet_a_ms, c.inet_b_ms].into_iter().flatten().reduce(f64::min);
+    // A time taken during a speed test is not a normal ping; show the latest one that is.
+    let best = fastest(c).and_then(|_| {
+        let normal = checks.iter().rev().find(|c| c.during_test != Some(true))?;
+        fastest(normal).filter(|_| now - normal.ts <= max_gap)
+    });
     let tone = match state {
         Connection::Online => Tone::Ok,
         Connection::LocalFault => Tone::Warning,
@@ -335,6 +371,19 @@ fn show_checks(ui: &Main, cfg: &Config, checks: &[Check], now: i64) {
     ui.set_internet_b(millis(c.inet_b_ms));
     ui.set_router(millis(c.gateway_ms));
     ui.set_dns(millis(c.dns_ms));
+    ui.set_dns_router(dns_reply(c.dns_router));
+    ui.set_dns_public(dns_reply(c.dns_public));
+    let recent = &checks[checks.partition_point(|c| c.ts < now - HOUR)..];
+    ui.set_dns_warning(
+        match verdict::dns_state(recent) {
+            DnsState::RouterPathFailing => {
+                "Asking through the router fails while a public server answers. The cause may be the router or what lies beyond it."
+            }
+            DnsState::Failing => "Neither the router nor Google answers, although the internet is reachable.",
+            DnsState::NotMeasured | DnsState::Working | DnsState::Unclear => "",
+        }
+        .into(),
+    );
     ui.set_link(c.link.label().into());
     ui.set_network(c.link.ssid.as_deref().unwrap_or_default().into());
     let (signal, tone) = match c.link.signal_dbm {
@@ -355,9 +404,10 @@ fn capital(text: &str) -> SharedString {
 
 fn draw_response(ui: &Main, checks: &[Check], now: i64, max_gap: i64) {
     let hour = &checks[checks.partition_point(|c| c.ts < now - HOUR)..];
-    let internet: Vec<_> =
-        hour.iter().map(|c| (c.ts, [c.inet_a_ms, c.inet_b_ms].into_iter().flatten().reduce(f64::min))).collect();
-    let router: Vec<_> = hour.iter().map(|c| (c.ts, c.gateway_ms)).collect();
+    // Left out entirely, not as missing values, so the line passes over them.
+    let normal = || hour.iter().filter(|c| c.during_test != Some(true));
+    let internet: Vec<_> = normal().map(|c| (c.ts, fastest(c))).collect();
+    let router: Vec<_> = normal().map(|c| (c.ts, c.gateway_ms)).collect();
     let top = internet.iter().chain(&router).filter_map(|p| p.1).fold(50.0, f64::max).min(300.0);
     let plot = Plot {
         start: now - HOUR,

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use crate::Result;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub provider: String,
     pub plan_mbps: f64,
@@ -15,6 +15,7 @@ pub struct Config {
     pub test_interval_mins: u64,
     pub test_secs: u64,
     pub daily_cap_mb: u64,
+    pub alerts: bool,
 }
 
 impl Default for Config {
@@ -28,6 +29,7 @@ impl Default for Config {
             test_interval_mins: 60,
             test_secs: 5,
             daily_cap_mb: 5000,
+            alerts: true,
         }
     }
 }
@@ -45,10 +47,14 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Replaces the config file. The running recorder picks the change up by itself.
+    /// Replaces the config file, keeping a damaged one as `config.toml.bak`. The running
+    /// recorder picks the change up by itself.
     pub fn save(&self) -> Result<()> {
         self.validate()?;
         let path = config_path()?;
+        if path.exists() && Self::load().is_err() {
+            std::fs::copy(&path, path.with_extension("toml.bak"))?;
+        }
         std::fs::create_dir_all(path.parent().expect("config path has a parent"))?;
         let draft = path.with_extension("toml.new");
         std::fs::write(&draft, self.to_toml())?;
@@ -101,7 +107,9 @@ impl Config {
              test_interval_mins = {}\n\
              test_secs = {}\n\
              # Automatic tests stop for the day at this much downloaded data.\n\
-             daily_cap_mb = {}\n",
+             daily_cap_mb = {}\n\n\
+             # Desktop notifications for outages, recoveries and confirmed slowdowns.\n\
+             alerts = {}\n",
             toml::Value::String(self.provider.clone()),
             self.plan_mbps,
             self.plan_verified,
@@ -110,6 +118,7 @@ impl Config {
             self.test_interval_mins,
             self.test_secs,
             self.daily_cap_mb,
+            self.alerts,
         )
     }
 }
@@ -141,9 +150,16 @@ mod tests {
             plan_mbps: 299.5,
             plan_verified: true,
             slow_fraction: 0.35,
+            alerts: false,
             ..Config::default()
         };
         assert_eq!(toml::from_str::<Config>(&cfg.to_toml()).unwrap(), cfg);
+    }
+
+    #[test]
+    fn settings_from_an_older_version_keep_their_values() {
+        let cfg: Config = toml::from_str("provider = \"Other\"\nplan_mbps = 50.0\n").unwrap();
+        assert_eq!(cfg, Config { provider: "Other".into(), plan_mbps: 50.0, ..Config::default() });
     }
 
     #[test]

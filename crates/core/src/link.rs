@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::net::Ipv4Addr;
+use std::path::Path;
 use std::process::Command;
 
 #[derive(Debug, Clone, Default)]
@@ -63,6 +64,24 @@ impl Link {
     }
 }
 
+/// Whether the charger has power. `None` when no charger is listed.
+pub fn on_ac() -> Option<bool> {
+    charger_online(Path::new("/sys/class/power_supply"))
+}
+
+/// Supply names differ between laptops, so chargers are found by their type.
+fn charger_online(dir: &Path) -> Option<bool> {
+    let mut found = None;
+    for supply in fs::read_dir(dir).ok()?.flatten() {
+        let read = |file: &str| fs::read_to_string(supply.path().join(file)).unwrap_or_default();
+        if matches!(read("type").trim(), "Mains" | "USB") {
+            let online = read("online").trim() == "1";
+            found = Some(online || found == Some(true));
+        }
+    }
+    found
+}
+
 /// Lowest-metric default route from `/proc/net/route`.
 fn default_route(table: &str) -> Option<(String, Ipv4Addr)> {
     table
@@ -118,6 +137,24 @@ mod tests {
         assert_eq!((link.ssid.as_deref(), link.label()), (Some("My home 5G"), "5 GHz"));
         let unknown = parse_iw("Not connected.\n");
         assert_eq!((unknown.signal_dbm, unknown.mbps, unknown.label()), (None, None, "Wi-Fi"));
+    }
+
+    #[test]
+    fn finds_chargers_by_type_not_name() {
+        let dir = std::env::temp_dir().join(format!("picket-power-{}", std::process::id()));
+        let supply = |name: &str, kind: &str, online: &str| {
+            let path = dir.join(name);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("type"), format!("{kind}\n")).unwrap();
+            fs::write(path.join("online"), format!("{online}\n")).unwrap();
+        };
+        supply("AC", "Battery", "1");
+        assert_eq!(charger_online(&dir), None);
+        supply("ADP1", "Mains", "0");
+        assert_eq!(charger_online(&dir), Some(false));
+        supply("ucsi-source-psy-1", "USB", "1");
+        assert_eq!(charger_online(&dir), Some(true));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
